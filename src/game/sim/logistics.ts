@@ -1,0 +1,1415 @@
+// Regras puras das fases de armazenagem e distribuição. Não importa React nem three.js.
+import { infraction, notice } from "./evolution";
+import { contractTarget } from "../missions";
+import { stepCleaning, cleaningHint } from "./cleaning";
+import {
+  PRODUCT_BLOCK_LETTER,
+  PRODUCT_COLOR_NAME,
+  PRODUCT_COLORS,
+  PRODUCT_LABEL,
+  PRODUCTS,
+} from "./items";
+import {
+  createWarehouseRun,
+  warehouseWorker,
+  stepWarehouseRun,
+  warehouseHint,
+  type WarehouseRun,
+} from "./warehouse";
+import {
+  DELIVERY_COLORS,
+  EXPEDITION_DROP,
+  EXPEDITION_LANES,
+  TRUCK_LANE,
+  TRUCK_SPAWN,
+  WAREHOUSE_SLOT_DEFS,
+  ZONES,
+  interactionKey,
+  type WarehouseSlotDef,
+} from "./warehouseWorld";
+import { T } from "./constants";
+import { targetTile, tileAt, tileIndex, type Game } from "./game";
+import type { LabelColor, Player, PlayerInput, ProductKind, TransportModal } from "./types";
+
+export const MODAL_ORDER: TransportModal[] = [
+  "rodoviario",
+  "ferroviario",
+  "aeroviario",
+  "maritimo",
+];
+export const MODAL_LABEL: Record<TransportModal, string> = {
+  rodoviario: "Rodoviário",
+  ferroviario: "Ferroviário",
+  aeroviario: "Aéreo",
+  maritimo: "Marítimo",
+};
+export const MODAL_COLORS: Record<TransportModal, string> = {
+  rodoviario: "#f2c230",
+  ferroviario: "#3d8bfd",
+  aeroviario: "#3ecf8e",
+  maritimo: "#39dacf",
+};
+
+type Holder = { type: "player" | "jack" | "forklift" | "agv"; id: number } | null;
+export interface LogisticsCargo {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  modal: TransportModal;
+  product: ProductKind;
+  destColor: LabelColor;
+  size: "caixa" | "palete";
+  status: "recebimento" | "carregado" | "armazenado" | "expedido" | "distribuido";
+  holder: Holder;
+  slot: number;
+  storedOnce: boolean;
+  cooldown: number;
+  deadline: number;
+  agvCounted?: number;
+}
+export interface StorageSlot extends WarehouseSlotDef {
+  cargo: number;
+}
+export interface PalletJack {
+  x: number;
+  z: number;
+  heading: number;
+  owner: number;
+  cargo: number;
+  product?: ProductKind;
+}
+export interface DrivenVehicle {
+  x: number;
+  z: number;
+  heading: number;
+  speed: number;
+  forkHeight: number;
+  driver: number;
+  cargo: number;
+}
+export interface LogisticsWorker {
+  vehicle: "empilhadeira" | "caminhao" | null;
+  jack: number;
+  carrying: number;
+  yaw: number;
+  pitch: number;
+  lastInfraction: number;
+}
+export interface ModalZone {
+  modal: TransportModal;
+  x: number;
+  z: number;
+}
+export interface LogisticsState {
+  mode: "warehouse" | "distribution";
+  delivery: WarehouseRun;
+  stage: "armazenagem" | "entrega" | "concluida" | "distribuicao";
+  cargo: LogisticsCargo[];
+  slots: StorageSlot[];
+  jacks: PalletJack[];
+  forklift: DrivenVehicle;
+  truck: DrivenVehicle;
+  workers: LogisticsWorker[];
+  zones: ModalZone[];
+  stored: number;
+  expedited: number;
+  distributed: number;
+  delivered: boolean;
+  nextCargo: number;
+  spawnIn: number;
+  totalSpawned: number;
+  routeProgress: number;
+  finishIn: number;
+}
+
+const FORKLIFT_ACCEL = 5;
+const FORKLIFT_MAX = 5.2;
+const TRUCK_ACCEL = 5.5;
+const TRUCK_MAX = 9;
+const INFRACTION_COOLDOWN = 3;
+export const FORK_LEVEL2_MIN = 0.9;
+export const BLOCO_STORE_RADIUS = 1.15;
+export const RACK_STORE_RADIUS = 1.25;
+export const EXPEDITION_RADIUS = 2.15;
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+const distance = (ax: number, az: number, bx: number, bz: number) => Math.hypot(ax - bx, az - bz);
+
+function emptyVehicle(x: number, z: number): DrivenVehicle {
+  return { x, z, heading: 0, speed: 0, forkHeight: 0.18, driver: -1, cargo: -1 };
+}
+
+function newCargo(
+  s: LogisticsState,
+  g: Game,
+  modal: TransportModal,
+  size: "caixa" | "palete",
+  index: number,
+  product: ProductKind = PRODUCTS[index % PRODUCTS.length] ?? "lanterna",
+  destColor: LabelColor = index % 2 === 0 ? "azul" : "laranja",
+): LogisticsCargo {
+  const warehouse = s.mode === "warehouse";
+  return {
+    id: s.nextCargo++,
+    x: warehouse ? ZONES.recebimento.x0 + 1 + (index % 3) * 1.8 : 2 + (index % 2) * 1.1,
+    y: size === "palete" ? 0.22 : 0.3,
+    z: warehouse ? ZONES.recebimento.z0 + 2 + Math.floor(index / 3) * 2.5 : 3 + (index % 5) * 1.5,
+    modal,
+    product,
+    destColor,
+    size,
+    status: "recebimento",
+    holder: null,
+    slot: -1,
+    storedOnce: false,
+    cooldown: 0,
+    deadline: g.time + 82,
+  };
+}
+
+export function createLogistics(g: Game): LogisticsState {
+  const mode = g.level.mode === "distribution" ? "distribution" : "warehouse";
+  if (!g.level.mode || g.level.mode === "production") {
+    return {
+      mode,
+      delivery: {
+        orders: [],
+        held: [],
+        passenger: -1,
+        spawnIn: 0,
+        delivered: 0,
+        nextColor: "azul",
+        lastWrong: [],
+        lastCollision: [],
+        truckCargo: [],
+        agvLevel: 0,
+        agvs: [],
+        agvSoundIn: 0,
+      },
+      stage: "armazenagem",
+      cargo: [],
+      slots: [],
+      jacks: [],
+      forklift: emptyVehicle(0, 0),
+      truck: { ...emptyVehicle(0, 0), heading: Math.PI },
+      workers: g.players.map(() => ({
+        vehicle: null,
+        jack: -1,
+        carrying: -1,
+        yaw: 0,
+        pitch: 0,
+        lastInfraction: -99,
+      })),
+      zones: [],
+      stored: 0,
+      expedited: 0,
+      distributed: 0,
+      delivered: false,
+      nextCargo: 1,
+      spawnIn: 0,
+      totalSpawned: 0,
+      routeProgress: 0,
+      finishIn: -1,
+    };
+  }
+  const target = contractTarget(Number(g.level.id.split("-")[1]) || 2, g.players.length);
+  const s: LogisticsState = {
+    mode,
+    delivery: createWarehouseRun(g),
+    stage: mode === "warehouse" ? "armazenagem" : "distribuicao",
+    cargo: [],
+    slots: mode === "warehouse" ? WAREHOUSE_SLOT_DEFS.map((def) => ({ ...def, cargo: -1 })) : [],
+    jacks:
+      mode === "warehouse"
+        ? PRODUCTS.map((product, i) => ({
+            x: ZONES.bloco.x0 + i * 2,
+            z: ZONES.bloco.z1 + 3,
+            heading: 0,
+            owner: -1,
+            cargo: -1,
+            product,
+          }))
+        : [
+            { x: 5, z: 13, heading: 0, owner: -1, cargo: -1 },
+            { x: 7, z: 13, heading: 0, owner: -1, cargo: -1 },
+          ],
+    forklift: emptyVehicle(
+      mode === "warehouse" ? ZONES.bloco.x0 + 7 : 9,
+      mode === "warehouse" ? ZONES.bloco.z1 + 3 : 13,
+    ),
+    truck: { ...emptyVehicle(TRUCK_SPAWN.x, TRUCK_SPAWN.z), heading: Math.PI },
+    workers: g.players.map(() => ({
+      vehicle: null,
+      jack: -1,
+      carrying: -1,
+      yaw: 0,
+      pitch: 0,
+      lastInfraction: -99,
+    })),
+    zones:
+      mode === "distribution"
+        ? [
+            { modal: "rodoviario", x: 20, z: 3 },
+            { modal: "ferroviario", x: 20, z: 7 },
+            { modal: "aeroviario", x: 20, z: 11 },
+            { modal: "maritimo", x: 12, z: 13 },
+          ]
+        : [],
+    stored: 0,
+    expedited: 0,
+    distributed: 0,
+    delivered: false,
+    nextCargo: 1,
+    spawnIn: 5,
+    totalSpawned: 0,
+    routeProgress: 0,
+    finishIn: -1,
+  };
+  const initial = mode === "warehouse" ? Math.max(8, target + 3) : Math.min(7, target + 4);
+  for (let i = 0; i < initial; i++) {
+    const cargo = newCargo(
+      s,
+      g,
+      MODAL_ORDER[i % 4] ?? "rodoviario",
+      mode === "warehouse" || i % 4 === 3 ? "palete" : "caixa",
+      i,
+      PRODUCTS[i % PRODUCTS.length] ?? "lanterna",
+      i % 2 === 0 ? "azul" : "laranja",
+    );
+    s.cargo.push(cargo);
+    s.totalSpawned++;
+  }
+  return s;
+}
+
+/** A produção da fase 1 abastece o recebimento por produto; mínimo de 8 mantém a fase jogável sozinha. */
+export function configureWarehouseStock(g: Game, stockByProduct: Record<ProductKind, number>) {
+  if (g.level.mode !== "warehouse") return;
+  const s = g.logistics;
+  const counts: Record<ProductKind, number> = {
+    lanterna: clamp(Math.floor(stockByProduct.lanterna || 0), 0, 12),
+    radio: clamp(Math.floor(stockByProduct.radio || 0), 0, 12),
+    controle: clamp(Math.floor(stockByProduct.controle || 0), 0, 12),
+  };
+  let total = counts.lanterna + counts.radio + counts.controle;
+  let padIdx = 0;
+  while (total < 8) {
+    const p = PRODUCTS[padIdx % PRODUCTS.length]!;
+    counts[p]++;
+    total++;
+    padIdx++;
+  }
+  while (total > 24) {
+    const maxProduct = PRODUCTS.reduce((a, b) => (counts[b] > counts[a] ? b : a), PRODUCTS[0]!);
+    if (counts[maxProduct] <= 0) break;
+    counts[maxProduct]--;
+    total--;
+  }
+  s.cargo = [];
+  s.nextCargo = 1;
+  s.totalSpawned = 0;
+  for (const slot of s.slots) slot.cargo = -1;
+  const remaining = { ...counts };
+  let idx = 0;
+  while (s.totalSpawned < total) {
+    let added = false;
+    for (const product of PRODUCTS) {
+      if (remaining[product] <= 0) continue;
+      remaining[product]--;
+      s.cargo.push(
+        newCargo(s, g, "rodoviario", "palete", idx, product, idx % 2 === 0 ? "azul" : "laranja"),
+      );
+      s.totalSpawned++;
+      idx++;
+      added = true;
+    }
+    if (!added) break;
+  }
+}
+
+function solid(g: Game, x: number, z: number) {
+  const t = tileAt(g, Math.round(x), Math.round(z));
+  return !t || (t.kind !== "floor" && t.kind !== "door" && t.kind !== "dock");
+}
+
+function resolve(g: Game, pos: { x: number; z: number }, radius: number): boolean {
+  const ox = pos.x;
+  const oz = pos.z;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let dz = -1; dz <= 1; dz++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const tx = Math.round(pos.x) + dx;
+        const tz = Math.round(pos.z) + dz;
+        if (!solid(g, tx, tz)) continue;
+        const qx = clamp(pos.x, tx - 0.5, tx + 0.5);
+        const qz = clamp(pos.z, tz - 0.5, tz + 0.5);
+        let vx = pos.x - qx;
+        let vz = pos.z - qz;
+        const d = Math.hypot(vx, vz);
+        if (d >= radius) continue;
+        if (d < 0.0001) {
+          vx = ox - tx || 1;
+          vz = oz - tz;
+        }
+        const l = Math.hypot(vx, vz) || 1;
+        pos.x += (vx / l) * (radius - d + 0.001);
+        pos.z += (vz / l) * (radius - d + 0.001);
+      }
+  }
+  return distance(ox, oz, pos.x, pos.z) > 0.001;
+}
+
+function penalize(g: Game, worker: number, reason: string, x: number, z: number) {
+  const w = g.logistics.workers[worker];
+  if (!w || g.time - w.lastInfraction < INFRACTION_COOLDOWN) return;
+  w.lastInfraction = g.time;
+  infraction(g, worker, x, z, reason, g.logistics.stage === "entrega");
+  g.score = Math.max(0, g.score - 6);
+  g.combo = 0;
+  g.events.push({ type: "logistics", good: false });
+}
+
+function reward(
+  g: Game,
+  worker: number,
+  cargo: LogisticsCargo,
+  points: number,
+  coins: number,
+  text: string,
+) {
+  const mult = g.level.logistics?.coinMultiplier ?? 1;
+  const earned = Math.max(1, Math.round(coins * mult));
+  g.score += points;
+  g.combo++;
+  g.stats.maxCombo = Math.max(g.stats.maxCombo, g.combo);
+  g.extra.coins += earned;
+  const name = g.extra.workers[worker]?.name ?? "Equipe";
+  notice(g, `${name}: ${text} · +${earned} coins`, cargo.x, cargo.z, true);
+  g.events.push({ type: "logistics", good: true });
+}
+
+function detach(s: LogisticsState, cargo: LogisticsCargo) {
+  if (cargo.holder?.type === "player") {
+    const w = s.workers[cargo.holder.id];
+    if (w) w.carrying = -1;
+  }
+  if (cargo.holder?.type === "jack") {
+    const j = s.jacks[cargo.holder.id];
+    if (j) j.cargo = -1;
+  }
+  if (cargo.holder?.type === "forklift") s.forklift.cargo = -1;
+  cargo.holder = null;
+}
+
+function attach(s: LogisticsState, cargo: LogisticsCargo, holder: Exclude<Holder, null>) {
+  if (cargo.slot >= 0) {
+    const slot = s.slots[cargo.slot];
+    if (slot) slot.cargo = -1;
+  }
+  cargo.slot = -1;
+  cargo.holder = holder;
+  cargo.status = "carregado";
+  cargo.cooldown = 0.75;
+  if (holder.type === "player") {
+    const w = s.workers[holder.id];
+    if (w) w.carrying = cargo.id;
+  }
+  if (holder.type === "jack") {
+    const j = s.jacks[holder.id];
+    if (j) j.cargo = cargo.id;
+  }
+  if (holder.type === "forklift") s.forklift.cargo = cargo.id;
+}
+
+function cargoById(s: LogisticsState, id: number) {
+  return s.cargo.find((c) => c.id === id);
+}
+function carriedBy(s: LogisticsState, type: "jack" | "forklift", id: number) {
+  return s.cargo.find((c) => c.holder?.type === type && c.holder.id === id);
+}
+function nearestCargo(
+  s: LogisticsState,
+  x: number,
+  z: number,
+  radius: number,
+  size?: "caixa" | "palete",
+) {
+  let best: LogisticsCargo | undefined;
+  let bd = radius;
+  for (const c of s.cargo) {
+    if (
+      c.holder ||
+      c.status === "expedido" ||
+      c.status === "distribuido" ||
+      c.cooldown > 0 ||
+      (size && c.size !== size)
+    )
+      continue;
+    const d = distance(x, z, c.x, c.z);
+    if (d < bd) {
+      bd = d;
+      best = c;
+    }
+  }
+  return best;
+}
+
+export function canWithdrawFromSlot(
+  s: LogisticsState,
+  slot: StorageSlot,
+  holderType: "jack" | "forklift",
+  forkHeight: number,
+): { ok: true } | { ok: false; reason: string } {
+  if (slot.level === 1 && (holderType !== "forklift" || forkHeight <= FORK_LEVEL2_MIN)) {
+    return { ok: false, reason: "Nível 2 exige empilhadeira com garfo acima de 0,9" };
+  }
+  if (slot.kind === "bloco") {
+    for (const q of s.slots) {
+      if (q.kind !== "bloco" || q.product !== slot.product || q.col !== slot.col || q.cargo < 0)
+        continue;
+      if (q.depth < slot.depth) {
+        return { ok: false, reason: "LIFO: retire primeiro o palete da frente" };
+      }
+      if (q.depth === slot.depth && q.level > slot.level) {
+        return { ok: false, reason: "LIFO: retire primeiro o palete de cima" };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function canStoreInSlot(
+  s: LogisticsState,
+  slot: StorageSlot,
+  cargo: LogisticsCargo,
+  holderType: "jack" | "forklift",
+  forkHeight: number,
+): { ok: true } | { ok: false; reason: string; penalty?: boolean } {
+  if (slot.cargo >= 0) return { ok: false, reason: "Posição ocupada" };
+  if (slot.product !== cargo.product) {
+    const reason =
+      slot.kind === "bloco"
+        ? `Bloco errado: leve ${PRODUCT_LABEL[cargo.product]} ao Bloco ${PRODUCT_BLOCK_LETTER[cargo.product]}`
+        : `Corredor errado: leve ${PRODUCT_LABEL[cargo.product]} ao corredor ${PRODUCT_COLOR_NAME[cargo.product]}`;
+    return { ok: false, reason, penalty: true };
+  }
+  if (slot.level === 1 && (holderType !== "forklift" || forkHeight <= FORK_LEVEL2_MIN)) {
+    return { ok: false, reason: "Nível 2 exige empilhadeira com garfo acima de 0,9" };
+  }
+  if (slot.kind === "bloco") {
+    if (slot.level === 1) {
+      const baseOccupied = s.slots.some(
+        (q) =>
+          q.kind === "bloco" &&
+          q.product === slot.product &&
+          q.col === slot.col &&
+          q.depth === slot.depth &&
+          q.level === 0 &&
+          q.cargo >= 0,
+      );
+      if (!baseOccupied) {
+        return { ok: false, reason: "Coloque primeiro no nível 1 ou abaixe o garfo" };
+      }
+      const blockedFront = s.slots.some(
+        (q) =>
+          q.kind === "bloco" &&
+          q.product === slot.product &&
+          q.col === slot.col &&
+          q.depth < slot.depth &&
+          q.cargo >= 0,
+      );
+      if (blockedFront) {
+        return { ok: false, reason: "LIFO: posição atrás de outra pilha" };
+      }
+    } else {
+      const blockedFront = s.slots.some(
+        (q) =>
+          q.kind === "bloco" &&
+          q.product === slot.product &&
+          q.col === slot.col &&
+          q.depth < slot.depth &&
+          q.cargo >= 0,
+      );
+      if (blockedFront) {
+        return { ok: false, reason: "LIFO: há palete na frente nesta coluna" };
+      }
+      const emptyBehind = s.slots.some(
+        (q) =>
+          q.kind === "bloco" &&
+          q.product === slot.product &&
+          q.col === slot.col &&
+          q.depth > slot.depth &&
+          q.level === 0 &&
+          q.cargo < 0,
+      );
+      if (emptyBehind) {
+        return { ok: false, reason: "LIFO: preencha do fundo para a frente" };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function tryPickupWarehousePallet(
+  g: Game,
+  x: number,
+  z: number,
+  radius: number,
+  holder: { type: "jack" | "forklift"; id: number },
+  forkHeight: number,
+  jackProduct?: ProductKind,
+) {
+  const s = g.logistics;
+  let best: LogisticsCargo | undefined;
+  let bestDist = radius;
+  let blockedReason: string | null = null;
+  let blockedCargo: LogisticsCargo | undefined;
+  let blockedDist = radius;
+
+  for (const c of s.cargo) {
+    if (
+      c.holder ||
+      c.size !== "palete" ||
+      c.status === "expedido" ||
+      c.status === "distribuido" ||
+      c.cooldown > 0
+    )
+      continue;
+    const d = distance(x, z, c.x, c.z);
+    if (d >= radius) continue;
+
+    if (c.slot < 0 && holder.type === "forklift" && forkHeight >= 0.55) {
+      if (d < blockedDist) {
+        blockedDist = d;
+        blockedReason = "Abaixe o garfo para pegar o palete no piso";
+        blockedCargo = c;
+      }
+      continue;
+    }
+
+    if (jackProduct && c.product !== jackProduct) {
+      if (d < blockedDist) {
+        blockedDist = d;
+        blockedReason = `Esta paleteira é do produto ${PRODUCT_LABEL[jackProduct]}`;
+        blockedCargo = c;
+      }
+      continue;
+    }
+
+    if (c.slot >= 0) {
+      const slot = s.slots[c.slot];
+      if (slot) {
+        const check = canWithdrawFromSlot(s, slot, holder.type, forkHeight);
+        if (!check.ok) {
+          if (d < blockedDist) {
+            blockedDist = d;
+            blockedReason = check.reason;
+            blockedCargo = c;
+          }
+          continue;
+        }
+      }
+    }
+
+    if (d < bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+
+  if (best) {
+    attach(s, best, holder);
+    return true;
+  }
+  if (blockedReason && blockedCargo) {
+    blockedCargo.cooldown = 0.7;
+    notice(g, blockedReason, blockedCargo.x, blockedCargo.z);
+  }
+  return false;
+}
+
+function slotApproachPoint(slot: StorageSlot) {
+  return {
+    x: slot.x,
+    z: slot.kind === "portaPaletes" ? slot.z + 0.9 : slot.z,
+  };
+}
+
+function storeIfAligned(
+  g: Game,
+  cargo: LogisticsCargo,
+  worker: number,
+  holderType: "jack" | "forklift",
+  forkHeight: number,
+  jackProduct?: ProductKind,
+): boolean {
+  const s = g.logistics;
+  if (s.mode !== "warehouse" || s.stage !== "armazenagem" || cargo.cooldown > 0) return false;
+
+  const targetLevel: 0 | 1 = holderType === "forklift" && forkHeight > FORK_LEVEL2_MIN ? 1 : 0;
+  const candidates: { slot: StorageSlot; idx: number; dist: number }[] = [];
+  for (let i = 0; i < s.slots.length; i++) {
+    const q = s.slots[i];
+    if (!q || q.cargo >= 0) continue;
+    const ap = slotApproachPoint(q);
+    const maxR = q.kind === "bloco" ? BLOCO_STORE_RADIUS : RACK_STORE_RADIUS;
+    const d = distance(cargo.x, cargo.z, ap.x, ap.z);
+    if (d < maxR) candidates.push({ slot: q, idx: i, dist: d });
+  }
+  if (!candidates.length) return false;
+
+  candidates.sort((a, b) => {
+    const la = a.slot.level === targetLevel ? 0 : 1;
+    const lb = b.slot.level === targetLevel ? 0 : 1;
+    if (la !== lb) return la - lb;
+    return a.dist - b.dist;
+  });
+
+  for (const cand of candidates) {
+    const check = canStoreInSlot(s, cand.slot, cargo, holderType, forkHeight);
+    if (!check.ok) continue;
+    const wState = g.logistics.workers[worker];
+    const cleanJack =
+      holderType === "jack" &&
+      jackProduct === cargo.product &&
+      (!wState || wState.lastInfraction < 0 || g.time - wState.lastInfraction > 10);
+
+    detach(s, cargo);
+    cargo.slot = cand.idx;
+    cand.slot.cargo = cargo.id;
+    cargo.x = cand.slot.x;
+    cargo.z = cand.slot.z;
+    cargo.y =
+      cand.slot.kind === "bloco"
+        ? cand.slot.level === 0
+          ? 0.22
+          : 1.04
+        : cand.slot.level === 0
+          ? 0.48
+          : 1.34;
+    cargo.status = "armazenado";
+    cargo.cooldown = 0.85;
+    if (!cargo.storedOnce) {
+      cargo.storedOnce = true;
+      s.stored++;
+      if (cleanJack) reward(g, worker, cargo, 35, 10, "palete armazenado · bônus paleteira");
+      else reward(g, worker, cargo, 25, 8, "palete armazenado");
+    }
+    return true;
+  }
+
+  for (const cand of candidates) {
+    const check = canStoreInSlot(s, cand.slot, cargo, holderType, forkHeight);
+    if (!check.ok && check.penalty) {
+      penalize(g, worker, check.reason, cargo.x, cargo.z);
+      cargo.cooldown = 0.9;
+      return false;
+    }
+  }
+
+  const fallbackCheck = canStoreInSlot(s, candidates[0]!.slot, cargo, holderType, forkHeight);
+  if (!fallbackCheck.ok) {
+    notice(g, fallbackCheck.reason, cargo.x, cargo.z);
+    cargo.cooldown = 0.7;
+  }
+  return false;
+}
+
+function shipIfAligned(g: Game, cargo: LogisticsCargo, worker: number): boolean {
+  const s = g.logistics;
+  if (s.mode !== "warehouse" || s.stage !== "armazenagem" || cargo.cooldown > 0) return false;
+  const lanes = [EXPEDITION_LANES.azul, EXPEDITION_LANES.laranja];
+  const lane = lanes
+    .map((l) => ({ lane: l, dist: distance(cargo.x, cargo.z, l.x, l.z) }))
+    .filter((entry) => entry.dist <= EXPEDITION_RADIUS)
+    .sort((a, b) => a.dist - b.dist)[0]?.lane;
+  if (!lane) return false;
+
+  if (!cargo.storedOnce) {
+    notice(g, "Armazene o palete antes de expedir", lane.x, lane.z);
+    cargo.cooldown = 0.8;
+    return false;
+  }
+  if (lane.color !== cargo.destColor) {
+    penalize(
+      g,
+      worker,
+      `expedição errada: leve para ${cargo.destColor === "azul" ? "Casa Azul" : "Casa Laranja"}`,
+      lane.x,
+      lane.z,
+    );
+    cargo.cooldown = 0.9;
+    return false;
+  }
+  detach(s, cargo);
+  cargo.status = "expedido";
+  cargo.x = EXPEDITION_DROP.x;
+  cargo.z = lane.color === "azul" ? EXPEDITION_DROP.z - 1.2 : EXPEDITION_DROP.z + 1.2;
+  cargo.y = 0.5;
+  s.expedited++;
+  g.stats.delivered++;
+  g.extra.shipped++;
+  const workerState = g.extra.workers[worker];
+  if (workerState) workerState.delivered++;
+  reward(g, worker, cargo, 40, 12, `pedido expedido (${lane.label})`);
+  return true;
+}
+
+function modalZoneAt(s: LogisticsState, x: number, z: number) {
+  return s.zones.find((zone) => distance(x, z, zone.x, zone.z) < 2.1);
+}
+
+function distributeIfAligned(
+  g: Game,
+  cargo: LogisticsCargo,
+  worker: number,
+  forced = false,
+): boolean {
+  const s = g.logistics;
+  if (s.mode !== "distribution" || (!forced && cargo.cooldown > 0)) return false;
+  const zone =
+    modalZoneAt(s, cargo.x, cargo.z) ??
+    (forced
+      ? modalZoneAt(s, g.players[worker]?.pos.x ?? 0, g.players[worker]?.pos.z ?? 0)
+      : undefined);
+  if (!zone) return false;
+  if (zone.modal !== cargo.modal) {
+    detach(s, cargo);
+    cargo.status = "recebimento";
+    cargo.x = zone.x - 2.2;
+    cargo.z = zone.z;
+    cargo.y = 0.25;
+    cargo.cooldown = 0.8;
+    g.stats.wrong++;
+    g.extra.missed++;
+    penalize(g, worker, `modal errado: leve ao ${MODAL_LABEL[cargo.modal]}`, cargo.x, cargo.z);
+    return true;
+  }
+  detach(s, cargo);
+  cargo.status = "distribuido";
+  cargo.x = zone.x;
+  cargo.z = zone.z;
+  cargo.y = 0.3;
+  s.distributed++;
+  g.stats.delivered++;
+  g.extra.shipped++;
+  const workerState = g.extra.workers[worker];
+  if (workerState) workerState.delivered++;
+  if (cargo.deadline - g.time > 35) g.extra.early++;
+  reward(g, worker, cargo, 35, 14, `${MODAL_LABEL[cargo.modal]} correto`);
+  return true;
+}
+
+export function nearestTargetSlot(
+  g: Game,
+  cargo: LogisticsCargo,
+  px: number,
+  pz: number,
+  holderType: "jack" | "forklift",
+  forkHeight: number,
+): StorageSlot | null {
+  const s = g.logistics;
+  let best: StorageSlot | null = null;
+  let bestDist = Infinity;
+  for (const slot of s.slots) {
+    const check = canStoreInSlot(s, slot, cargo, holderType, forkHeight);
+    if (!check.ok) continue;
+    const ap = slotApproachPoint(slot);
+    const d = distance(px, pz, ap.x, ap.z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = slot;
+    }
+  }
+  if (!best && holderType === "forklift") {
+    for (const slot of s.slots) {
+      const check = canStoreInSlot(s, slot, cargo, "forklift", 1.2);
+      if (!check.ok) continue;
+      const ap = slotApproachPoint(slot);
+      const d = distance(px, pz, ap.x, ap.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = slot;
+      }
+    }
+  }
+  return best;
+}
+
+export interface TargetAlignmentInfo {
+  x: number;
+  z: number;
+  slotX: number;
+  slotZ: number;
+  slotY: number;
+  cargoX: number;
+  cargoZ: number;
+  color: string;
+  label: string;
+  level: number;
+  aligned: boolean;
+}
+
+export function targetAlignmentInfo(g: Game, player = 0): TargetAlignmentInfo | null {
+  if (g.level.mode !== "warehouse") return null;
+  const s = g.logistics;
+  const p = g.players[player];
+  const w = s.workers[player];
+  if (!p || !w) return null;
+
+  let cargo: LogisticsCargo | undefined;
+  let holderType: "jack" | "forklift" = "jack";
+  let forkHeight = 0;
+
+  if (w.vehicle === "empilhadeira" && s.forklift.driver === player && s.forklift.cargo >= 0) {
+    cargo = cargoById(s, s.forklift.cargo);
+    holderType = "forklift";
+    forkHeight = s.forklift.forkHeight;
+  } else if (w.jack >= 0) {
+    const jack = s.jacks[w.jack];
+    if (jack && jack.cargo >= 0) {
+      cargo = cargoById(s, jack.cargo);
+      holderType = "jack";
+    }
+  }
+  if (!cargo) return null;
+
+  if (cargo.storedOnce) {
+    const lane = EXPEDITION_LANES[cargo.destColor];
+    const dist = distance(cargo.x, cargo.z, lane.x, lane.z);
+    return {
+      x: lane.x,
+      z: lane.z,
+      slotX: lane.x,
+      slotZ: lane.z,
+      slotY: 0.05,
+      cargoX: cargo.x,
+      cargoZ: cargo.z,
+      color: DELIVERY_COLORS[lane.color],
+      label: `Expedição · ${lane.label}`,
+      level: 0,
+      aligned: dist <= EXPEDITION_RADIUS,
+    };
+  }
+
+  // Usa a mesma distância de storeIfAligned para detectar se o palete está alinhado a uma posição válida.
+  const targetLevel: 0 | 1 = holderType === "forklift" && forkHeight > FORK_LEVEL2_MIN ? 1 : 0;
+  let alignedSlot: StorageSlot | null = null;
+  let alignedKey = Infinity;
+  for (const q of s.slots) {
+    if (q.cargo >= 0) continue;
+    const ap = slotApproachPoint(q);
+    const maxR = q.kind === "bloco" ? BLOCO_STORE_RADIUS : RACK_STORE_RADIUS;
+    const d = distance(cargo.x, cargo.z, ap.x, ap.z);
+    if (d >= maxR) continue;
+    if (!canStoreInSlot(s, q, cargo, holderType, forkHeight).ok) continue;
+    const key = (q.level === targetLevel ? 0 : 100) + d;
+    if (key < alignedKey) {
+      alignedKey = key;
+      alignedSlot = q;
+    }
+  }
+
+  const slot = alignedSlot ?? nearestTargetSlot(g, cargo, p.pos.x, p.pos.z, holderType, forkHeight);
+  if (!slot) return null;
+  return {
+    x: slot.x,
+    z: slot.kind === "portaPaletes" ? slot.z + 1.0 : slot.z,
+    slotX: slot.x,
+    slotZ: slot.z,
+    slotY: slot.level === 1 ? (slot.kind === "bloco" ? 0.92 : 1.15) : 0.05,
+    cargoX: cargo.x,
+    cargoZ: cargo.z,
+    color: PRODUCT_COLORS[slot.product],
+    label: slot.label,
+    level: slot.level,
+    aligned: alignedSlot !== null,
+  };
+}
+
+export function nearestTargetPosition(
+  g: Game,
+  player = 0,
+): { x: number; z: number; color: string; label: string; level: number } | null {
+  const info = targetAlignmentInfo(g, player);
+  if (!info) return null;
+  return {
+    x: info.x,
+    z: info.z,
+    color: info.color,
+    label: info.label,
+    level: info.level,
+  };
+}
+
+function drive(
+  g: Game,
+  vehicle: DrivenVehicle,
+  input: PlayerInput,
+  dt: number,
+  truck: boolean,
+  worker: number,
+) {
+  const throttle = clamp(-input.moveZ, -1, 1);
+  const max = truck ? TRUCK_MAX : FORKLIFT_MAX;
+  const accel = truck ? TRUCK_ACCEL : FORKLIFT_ACCEL;
+  vehicle.speed += throttle * accel * dt;
+  if (Math.abs(throttle) < 0.05) vehicle.speed *= Math.exp(-2.2 * dt);
+  vehicle.speed = clamp(vehicle.speed, -max * 0.45, max);
+  const steer = clamp(input.moveX, -1, 1);
+  if (Math.abs(vehicle.speed) > 0.08)
+    vehicle.heading -=
+      steer *
+      clamp(Math.abs(vehicle.speed) / 3, 0.25, 1) *
+      dt *
+      (truck ? 1.15 : 1.7) *
+      Math.sign(vehicle.speed);
+  if (truck) vehicle.heading = clamp(vehicle.heading, -0.58, 0.58);
+  const old = { x: vehicle.x, z: vehicle.z };
+  vehicle.x += Math.sin(vehicle.heading) * vehicle.speed * dt;
+  vehicle.z += Math.cos(vehicle.heading) * vehicle.speed * dt;
+  let collided = false;
+  if (truck) {
+    vehicle.x = clamp(vehicle.x, TRUCK_LANE.minX, TRUCK_LANE.maxX);
+    vehicle.z = Math.max(TRUCK_LANE.minZ, vehicle.z);
+    collided = old.x !== vehicle.x && Math.abs(vehicle.speed) > 2;
+    if (vehicle.x <= TRUCK_LANE.minX + 0.01 || vehicle.x >= TRUCK_LANE.maxX - 0.01) {
+      vehicle.heading *= 0.35;
+      vehicle.speed *= 0.65;
+    }
+  } else {
+    const next = { x: vehicle.x, z: vehicle.z };
+    collided = resolve(g, next, 0.55);
+    if (
+      g.players.some(
+        (p) =>
+          p.id !== worker &&
+          !g.logistics.workers[p.id]?.vehicle &&
+          distance(next.x, next.z, p.pos.x, p.pos.z) < 0.95,
+      )
+    ) {
+      next.x = old.x;
+      next.z = old.z;
+      collided = true;
+    }
+    vehicle.x = next.x;
+    vehicle.z = next.z;
+    if (collided) vehicle.speed *= 0.25;
+    vehicle.forkHeight = clamp(
+      vehicle.forkHeight + ((input.forkUp ? 1 : 0) - (input.forkDown ? 1 : 0)) * dt * 0.85,
+      0.12,
+      1.35,
+    );
+  }
+  if (collided)
+    penalize(
+      g,
+      worker,
+      truck ? "colisão no limite da pista" : "colisão com a empilhadeira",
+      vehicle.x,
+      vehicle.z,
+    );
+  if (Math.abs(vehicle.speed) > (truck ? 7.4 : 4.7))
+    penalize(g, worker, "excesso de velocidade", vehicle.x, vehicle.z);
+}
+
+export function moveLogisticsPlayer(
+  g: Game,
+  p: Player,
+  w: LogisticsWorker,
+  input: PlayerInput,
+  dt: number,
+) {
+  const hasAbsoluteLook =
+    typeof input.yaw === "number" &&
+    Number.isFinite(input.yaw) &&
+    typeof input.pitch === "number" &&
+    Number.isFinite(input.pitch);
+  if (hasAbsoluteLook) {
+    w.yaw = input.yaw!;
+    w.pitch = clamp(input.pitch!, -1.15, 1.15);
+  } else if (p.id === 0) {
+    w.yaw += (input.lookX ?? 0) * 0.0025;
+    w.pitch = clamp(w.pitch - (input.lookY ?? 0) * 0.002, -1.15, 1.15);
+  }
+  const useYaw = p.id === 0 || hasAbsoluteLook;
+  let mx = clamp(input.moveX, -1, 1);
+  let mz = clamp(input.moveZ, -1, 1);
+  if (useYaw) {
+    const x = mx * Math.cos(w.yaw) - mz * Math.sin(w.yaw);
+    const z = mx * Math.sin(w.yaw) + mz * Math.cos(w.yaw);
+    mx = x;
+    mz = z;
+  }
+  const length = Math.hypot(mx, mz);
+  if (length > 1) {
+    mx /= length;
+    mz /= length;
+  }
+  const speed = T.PLAYER_SPEED * (w.jack >= 0 ? 0.68 : 1);
+  p.vel.x += (mx * speed - p.vel.x) * (1 - Math.exp(-14 * dt));
+  p.vel.z += (mz * speed - p.vel.z) * (1 - Math.exp(-14 * dt));
+  p.pos.x += p.vel.x * dt;
+  p.pos.z += p.vel.z * dt;
+  resolve(g, p.pos, T.PLAYER_RADIUS);
+  p.moving = length > 0.15;
+  if (length > 0.15) {
+    p.facing.x = mx / Math.max(1, length);
+    p.facing.z = mz / Math.max(1, length);
+  } else if (useYaw) {
+    p.facing.x = Math.sin(w.yaw);
+    p.facing.z = -Math.cos(w.yaw);
+  }
+  const target = targetTile(g, p);
+  p.target = target ? tileIndex(g, target) : -1;
+}
+
+function moveOnFoot(g: Game, p: Player, w: LogisticsWorker, input: PlayerInput, dt: number) {
+  moveLogisticsPlayer(g, p, w, input, dt);
+}
+
+function stepWarehouseWorker(g: Game, p: Player, input: PlayerInput, dt: number) {
+  const s = g.logistics;
+  const w = s.workers[p.id];
+  const f = s.forklift;
+  if (!w || stepCleaning(g, p, input, dt)) return;
+  if (s.mode === "warehouse" && warehouseWorker(g, p, input, dt)) return;
+  if (w.vehicle === "empilhadeira") {
+    drive(g, f, input, dt, false, p.id);
+    p.pos.x = f.x;
+    p.pos.z = f.z;
+    p.facing.x = Math.sin(f.heading);
+    p.facing.z = Math.cos(f.heading);
+    p.moving = Math.abs(f.speed) > 0.1;
+    if ((input.interactPressed || input.contextPressed) && Math.abs(f.speed) < 1.2) {
+      w.vehicle = null;
+      w.yaw = Math.PI - f.heading;
+      f.driver = -1;
+      p.pos.x = f.x + Math.cos(f.heading);
+      p.pos.z = f.z - Math.sin(f.heading);
+      resolve(g, p.pos, T.PLAYER_RADIUS);
+    }
+    return;
+  }
+  if (
+    s.mode === "warehouse" &&
+    (input.interactPressed || input.contextPressed) &&
+    distance(p.pos.x, p.pos.z, f.x, f.z) < 1.35 &&
+    f.driver < 0
+  ) {
+    w.vehicle = "empilhadeira";
+    f.driver = p.id;
+    if (w.jack >= 0) {
+      const j = s.jacks[w.jack];
+      if (j) j.owner = -1;
+      w.jack = -1;
+    }
+    return;
+  }
+  if (input.interactPressed || input.contextPressed) {
+    if (w.jack >= 0) {
+      const j = s.jacks[w.jack];
+      if (j) j.owner = -1;
+      w.jack = -1;
+    } else {
+      const index = s.jacks.findIndex(
+        (j) => j.owner < 0 && distance(p.pos.x, p.pos.z, j.x, j.z) < 1.25,
+      );
+      if (index >= 0) {
+        w.jack = index;
+        const jack = s.jacks[index];
+        if (jack) jack.owner = p.id;
+      }
+    }
+  }
+  moveOnFoot(g, p, w, input, dt);
+  if (w.jack >= 0) {
+    const j = s.jacks[w.jack];
+    if (!j) return;
+    j.heading = Math.atan2(p.facing.x, p.facing.z);
+    j.x = p.pos.x + p.facing.x * 0.62;
+    j.z = p.pos.z + p.facing.z * 0.62;
+    resolve(g, j, 0.32);
+    if (j.cargo < 0) {
+      if (s.mode === "warehouse") {
+        tryPickupWarehousePallet(
+          g,
+          j.x + p.facing.x * 0.5,
+          j.z + p.facing.z * 0.5,
+          1.2,
+          { type: "jack", id: w.jack },
+          0,
+          j.product,
+        );
+      } else {
+        const c = nearestCargo(s, j.x + p.facing.x * 0.5, j.z + p.facing.z * 0.5, 1.05, "palete");
+        if (c) attach(s, c, { type: "jack", id: w.jack });
+      }
+    }
+    if (input.dash && j.cargo >= 0) {
+      const c = cargoById(s, j.cargo);
+      if (c) {
+        detach(s, c);
+        c.status = "recebimento";
+        c.x = j.x + p.facing.x;
+        c.z = j.z + p.facing.z;
+        c.y = 0.22;
+        c.cooldown = 0.8;
+        penalize(g, p.id, "queda de carga", c.x, c.z);
+      }
+    }
+  }
+  if (
+    input.pick ||
+    (s.mode === "distribution" && (input.interactPressed || input.contextPressed) && w.jack < 0)
+  ) {
+    if (w.carrying >= 0) {
+      const c = cargoById(s, w.carrying);
+      if (c && !distributeIfAligned(g, c, p.id, true)) {
+        detach(s, c);
+        c.status = "recebimento";
+        c.x = p.pos.x + p.facing.x * 0.65;
+        c.z = p.pos.z + p.facing.z * 0.65;
+        c.y = 0.25;
+      }
+    } else {
+      const c = nearestCargo(
+        s,
+        p.pos.x + p.facing.x * 0.5,
+        p.pos.z + p.facing.z * 0.5,
+        1.05,
+        "caixa",
+      );
+      if (c) attach(s, c, { type: "player", id: p.id });
+      else if (nearestCargo(s, p.pos.x, p.pos.z, 1, "palete"))
+        notice(
+          g,
+          s.mode === "warehouse"
+            ? "Palete exige paleteira ou empilhadeira"
+            : "Palete exige paleteira",
+          p.pos.x,
+          p.pos.z,
+        );
+    }
+  }
+  if (w.carrying >= 0) {
+    const c = cargoById(s, w.carrying);
+    if (c) {
+      c.x = p.pos.x + p.facing.x * 0.48;
+      c.z = p.pos.z + p.facing.z * 0.48;
+      c.y = 0.8;
+    }
+  }
+}
+
+function stepEquipment(g: Game, dt: number) {
+  const s = g.logistics;
+  for (const c of s.cargo) c.cooldown = Math.max(0, c.cooldown - dt);
+  const f = s.forklift;
+  const fx = f.x + Math.sin(f.heading);
+  const fz = f.z + Math.cos(f.heading);
+  if (f.driver >= 0) {
+    if (f.cargo < 0) {
+      if (s.mode === "warehouse") {
+        tryPickupWarehousePallet(g, fx, fz, 1.25, { type: "forklift", id: 0 }, f.forkHeight);
+      } else if (f.forkHeight < 0.55) {
+        const c = nearestCargo(s, fx, fz, 1.05, "palete");
+        if (c) attach(s, c, { type: "forklift", id: 0 });
+      }
+    }
+    const carried = carriedBy(s, "forklift", 0);
+    if (carried) {
+      carried.x = fx;
+      carried.z = fz;
+      carried.y = f.forkHeight + 0.18;
+      if (s.mode === "warehouse") {
+        if (!storeIfAligned(g, carried, f.driver, "forklift", f.forkHeight))
+          shipIfAligned(g, carried, f.driver);
+      } else distributeIfAligned(g, carried, f.driver);
+    }
+  }
+  s.jacks.forEach((j, index) => {
+    if (j.owner < 0) return;
+    const c = carriedBy(s, "jack", index);
+    if (!c) return;
+    c.x = j.x + Math.sin(j.heading) * 0.58;
+    c.z = j.z + Math.cos(j.heading) * 0.58;
+    c.y = 0.22;
+    if (
+      resolve(g, c, 0.3) &&
+      Math.hypot(g.players[j.owner]?.vel.x ?? 0, g.players[j.owner]?.vel.z ?? 0) > 3
+    )
+      penalize(g, j.owner, "colisão com a carga", c.x, c.z);
+    if (s.mode === "warehouse") {
+      if (!storeIfAligned(g, c, j.owner, "jack", 0, j.product)) shipIfAligned(g, c, j.owner);
+    } else distributeIfAligned(g, c, j.owner);
+  });
+}
+
+function spawnDistribution(g: Game, dt: number) {
+  const s = g.logistics;
+  const target = contractTarget(3, g.players.length);
+  s.spawnIn -= dt;
+  if (s.spawnIn > 0 || s.totalSpawned >= Math.max(target + 5, 26)) return;
+  s.spawnIn = Math.max(4.5, 8 - g.players.length * 0.6);
+  const i = s.totalSpawned;
+  s.cargo.push(
+    newCargo(s, g, MODAL_ORDER[i % 4] ?? "rodoviario", i % 4 === 3 ? "palete" : "caixa", i),
+  );
+  s.totalSpawned++;
+  g.events.push({ type: "order", vip: false });
+}
+
+function checkDeadlines(g: Game) {
+  const s = g.logistics;
+  for (const c of s.cargo) {
+    if (c.status === "distribuido" || g.time <= c.deadline) continue;
+    c.deadline = g.time + 65;
+    const owner = c.holder?.type === "player" ? c.holder.id : 0;
+    penalize(g, owner, `carga do modal ${MODAL_LABEL[c.modal]} atrasou`, c.x, c.z);
+  }
+}
+
+export function stepLogistics(g: Game, dt: number, inputs: PlayerInput[]) {
+  const s = g.logistics;
+
+  for (const p of g.players)
+    stepWarehouseWorker(
+      g,
+      p,
+      inputs[p.id] ?? {
+        moveX: 0,
+        moveZ: 0,
+        pick: false,
+        interact: false,
+        interactPressed: false,
+        dash: false,
+      },
+      dt,
+    );
+  stepEquipment(g, dt);
+  if (s.mode === "warehouse") stepWarehouseRun(g, dt);
+  if (s.mode === "distribution") {
+    spawnDistribution(g, dt);
+    checkDeadlines(g);
+  }
+}
+
+export function logisticsHints(
+  g: Game,
+  focusPlayer?: number,
+  localControls = false,
+): { player: number | null; text: string; tone: "info" | "warn" }[] {
+  const s = g.logistics;
+  const targetPlayers =
+    focusPlayer !== undefined ? g.players.filter((p) => p.id === focusPlayer) : g.players;
+  if (s.stage === "entrega" || s.stage === "concluida") {
+    const pid = focusPlayer ?? 0;
+    return [
+      {
+        player: pid,
+        text:
+          s.stage === "concluida"
+            ? "Entrega concluída!"
+            : "W/S acelera/freia · A/D dirige · siga a faixa no chão",
+        tone: "info",
+      },
+      ...(g.players.length > 1 && focusPlayer === undefined
+        ? [
+            {
+              player: null,
+              text: `Entrega: ${Math.round(s.routeProgress * 100)}% · câmera compartilhada`,
+              tone: "info" as const,
+            },
+          ]
+        : []),
+    ];
+  }
+  return targetPlayers.map((p) => {
+    const w = s.workers[p.id];
+    const clean = cleaningHint(g, p, localControls);
+    if (clean) return { player: p.id, text: clean, tone: "info" as const };
+    const context = s.mode === "warehouse" ? warehouseHint(g, p, localControls) : null;
+    if (context) return { player: p.id, text: context, tone: "info" as const };
+    if (!w) return { player: p.id, text: "", tone: "info" as const };
+    const keyIdx = localControls ? 0 : p.id;
+    const key = interactionKey(keyIdx);
+    const target = s.mode === "warehouse" ? nearestTargetPosition(g, p.id) : null;
+    if (w.vehicle === "empilhadeira") {
+      const base =
+        keyIdx === 0
+          ? "W/S acelera/ré · A/D gira · R/F garfo · E sair"
+          : "Setas dirigem · ]/[ garfo · L sair";
+      if (target) {
+        const levelTip =
+          target.level === 1 && s.forklift.forkHeight <= FORK_LEVEL2_MIN ? " (garfo > 0,9)" : "";
+        return {
+          player: p.id,
+          text: `${target.label}${levelTip} · ${base}`,
+          tone: "info" as const,
+        };
+      }
+      return { player: p.id, text: base, tone: "info" as const };
+    }
+    if (w.jack >= 0) {
+      const jack = s.jacks[w.jack];
+      if (target) {
+        return {
+          player: p.id,
+          text: `[${key}] Soltar paleteira · ${target.label}`,
+          tone: "info" as const,
+        };
+      }
+      if (jack?.product) {
+        return {
+          player: p.id,
+          text: `[${key}] Soltar paleteira · pegue ${PRODUCT_LABEL[jack.product]} (${PRODUCT_COLOR_NAME[jack.product]})`,
+          tone: "info" as const,
+        };
+      }
+      return {
+        player: p.id,
+        text: `[${key}] Soltar paleteira · movimento empurra`,
+        tone: "info" as const,
+      };
+    }
+    if (w.carrying >= 0) {
+      const c = cargoById(s, w.carrying);
+      return {
+        player: p.id,
+        text: c ? `Etiqueta: ${MODAL_LABEL[c.modal]} · Espaço solta` : "Leve a carga ao modal",
+        tone: "info" as const,
+      };
+    }
+    if (
+      s.mode === "warehouse" &&
+      distance(p.pos.x, p.pos.z, s.forklift.x, s.forklift.z) < 1.7 &&
+      s.forklift.driver < 0
+    )
+      return { player: p.id, text: `[${key}] Entrar na empilhadeira`, tone: "info" as const };
+    const nearJack = s.jacks.find((j) => j.owner < 0 && distance(p.pos.x, p.pos.z, j.x, j.z) < 1.6);
+    if (nearJack) {
+      return {
+        player: p.id,
+        text: nearJack.product
+          ? `[${key}] Usar paleteira ${PRODUCT_COLOR_NAME[nearJack.product]} (${PRODUCT_LABEL[nearJack.product]})`
+          : `[${key}] Usar paleteira`,
+        tone: "info" as const,
+      };
+    }
+    if (s.mode === "distribution")
+      return {
+        player: p.id,
+        text: "Leia a etiqueta e leve ao modal correspondente",
+        tone: "info" as const,
+      };
+    return {
+      player: p.id,
+      text:
+        s.stored < s.expedited + 1
+          ? "Armazene os paletes por produto (Bloco ou Porta-paletes)"
+          : "Retire um palete armazenado e leve à faixa da expedição",
+      tone: "info" as const,
+    };
+  });
+}

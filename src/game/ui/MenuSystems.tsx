@@ -1,0 +1,142 @@
+import { useState } from "react";
+import { Boxes, Coins, Lock, Warehouse, Wifi, Wrench, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { LEVELS } from "../levels";
+import { disconnectRoom, openRoom } from "../network";
+import { useUI } from "../store";
+
+export function MenuSystems() {
+  const ui = useUI();
+  const [code, setCode] = useState("");
+  const icons = [Boxes, Warehouse, Boxes];
+  return (
+    <div className="max-w-3xl space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="flex items-center gap-2 font-display text-2xl font-bold text-primary">
+          <Coins /> {ui.progress.coins} TurnoCoins
+        </span>
+        <Button variant="outline" onClick={() => useUI.setState({ screen: "workshop" })}>
+          <Wrench /> Oficina
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-muted-foreground">Seleção de fases</span>
+        {ui.testMode && <TestBadge />}
+        <Button
+          size="sm"
+          variant="ghost"
+          className="ml-auto h-7 px-2 text-xs text-muted-foreground"
+          aria-pressed={ui.testMode}
+          onClick={() => ui.setTestMode(!ui.testMode)}
+        >
+          {ui.testMode ? "Desligar modo teste" : "Modo teste"}
+        </Button>
+      </div>
+      <div className="grid gap-2 sm:grid-cols-3">
+        {LEVELS.map((level, i) => {
+          const Icon = icons[i] ?? Boxes;
+          const locked = !ui.testMode && i + 1 > ui.progress.unlocked;
+          return (
+            <Button
+              key={level.id}
+              variant="outline"
+              className={`h-auto flex-col items-start whitespace-normal p-3 text-left ${ui.selectedLevel === i ? "ring-2 ring-primary" : ""}`}
+              disabled={locked || ui.onlineRole === "guest"}
+              onClick={() => useUI.setState({ selectedLevel: i })}
+            >
+              <span className="flex items-center gap-2 font-display text-xl font-bold">
+                <Icon /> Fase {i + 1} {locked && <Lock />}
+              </span>
+              <span>{level.subtitle}</span>
+              <span className="text-xs text-muted-foreground">
+                {locked
+                  ? "Conclua a fase anterior"
+                  : `${level.logistics?.coinMultiplier ?? 1}× coins · ${level.name}`}
+              </span>
+            </Button>
+          );
+        })}
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {Array.from({ length: ui.players }, (_, i) => (
+          <label key={i} className="text-sm font-semibold text-muted-foreground">
+            {["Lumi", "Beni", "Lumi 2", "Beni 2"][i]} · Nome do jogador
+            <input
+              aria-label={`Nome do jogador ${i + 1}`}
+              className="mt-1 w-full rounded-md border border-input bg-background/80 px-3 py-2 text-foreground"
+              maxLength={12}
+              value={ui.progress.names[i] ?? ""}
+              disabled={Boolean(ui.onlineRole && (ui.onlineRole === "host" ? i === 1 : i === 0))}
+              onChange={(e) => ui.setPlayerName(i, e.target.value)}
+            />
+          </label>
+        ))}
+      </div>
+      <label className="flex items-center gap-2 text-sm font-semibold">
+        <input
+          type="checkbox"
+          checked={ui.progress.reduced}
+          onChange={(e) => ui.setReduced(e.target.checked)}
+        />{" "}
+        Reduzir efeitos
+      </label>
+      <section className="border-t border-border pt-4">
+        <h2 className="mb-3 flex items-center gap-2 font-display text-2xl font-bold">
+          <Wifi /> Multiplayer Online · 2 jogadores
+        </h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            disabled={Boolean(ui.onlineRole)}
+            onClick={() => void openRoom()}
+          >
+            Criar Sala
+          </Button>
+          <input
+            aria-label="Código de sala"
+            placeholder="Código de sala"
+            maxLength={5}
+            value={code}
+            onChange={(e) => setCode(e.target.value.toUpperCase())}
+            className="w-36 rounded-md border border-input bg-background/80 px-3 py-2 uppercase"
+          />
+          <Button
+            variant="outline"
+            disabled={code.length !== 5 || Boolean(ui.onlineRole)}
+            onClick={() => void openRoom(code)}
+          >
+            Entrar na Sala
+          </Button>
+          {ui.onlineRole && (
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="Sair da sala"
+              title="Sair da sala"
+              onClick={disconnectRoom}
+            >
+              <X />
+            </Button>
+          )}
+        </div>
+        {ui.onlineCode && (
+          <p className="mt-2 font-display text-xl font-bold text-primary">
+            Código: {ui.onlineCode}
+          </p>
+        )}
+        {ui.onlineStatus && (
+          <p role="status" className="mt-2 text-sm text-muted-foreground">
+            {ui.onlineStatus}
+          </p>
+        )}
+      </section>
+    </div>
+  );
+}
+export function TestBadge() {
+  return (
+    <span className="rounded border border-primary/60 bg-primary/15 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-widest text-primary">
+      MODO TESTE
+    </span>
+  );
+}

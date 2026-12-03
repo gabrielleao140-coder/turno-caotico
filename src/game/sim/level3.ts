@@ -1,0 +1,52 @@
+import type { LevelDef } from "./types";
+
+/** Fase 3 — terminal multimodal com quatro destinos sinalizados. */
+export const LEVEL_3: LevelDef = {
+  id: "1-3",
+  world: 1,
+  name: "Terminal Multimodal",
+  subtitle: "Distribuição",
+  seed: 3003,
+  duration: 300,
+  stars: [168, 420, 735],
+  mode: "distribution",
+  grid: [
+    "########################",
+    "#Q....................R#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "#......................#",
+    "########################",
+  ],
+  products: ["lanterna", "radio", "controle"],
+  spawnSequence: [],
+  playerSpawns: [
+    { x: 4, z: 12 },
+    { x: 5, z: 12 },
+    { x: 6, z: 12 },
+    { x: 7, z: 12 },
+  ],
+  forkliftRoute: [
+    { x: 9, z: 13 },
+    { x: 11, z: 13 },
+  ],
+  outages: [],
+  logistics: {
+    modal: "aeroviario",
+    coinMultiplier: 1.5,
+    window: 6,
+    transfer: 4,
+    orderInterval: 26,
+    oilInterval: 36,
+  },
+};

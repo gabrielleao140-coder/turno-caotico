@@ -1,0 +1,205 @@
+// Keyboard + gamepad → one PlayerInput per player per frame.
+import type { PlayerInput } from "./sim/types";
+
+export interface KeyBinding {
+  up: string[];
+  down: string[];
+  left: string[];
+  right: string[];
+  pick: string[];
+  interact: string[];
+  dash: string[];
+  forkUp: string[];
+  forkDown: string[];
+}
+
+export const BINDINGS: KeyBinding[] = [
+  {
+    up: ["KeyW"],
+    down: ["KeyS"],
+    left: ["KeyA"],
+    right: ["KeyD"],
+    pick: ["Space"],
+    interact: ["KeyE"],
+    dash: ["ShiftLeft", "KeyQ"],
+    forkUp: ["KeyR"],
+    forkDown: ["KeyF"],
+  },
+  {
+    up: ["ArrowUp"],
+    down: ["ArrowDown"],
+    left: ["ArrowLeft"],
+    right: ["ArrowRight"],
+    pick: ["KeyK", "Numpad1", "Enter"],
+    interact: ["KeyL", "Numpad2"],
+    dash: ["KeyJ", "Numpad3", "ShiftRight"],
+    forkUp: ["BracketRight", "Numpad8"],
+    forkDown: ["BracketLeft", "Numpad5"],
+  },
+];
+
+const contextKeys = ["KeyE", "Enter"];
+const truckKeys = ["KeyF", "ControlRight"];
+const PREVENT = new Set(["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+
+const held = new Set<string>();
+const pressed = new Set<string>();
+let mouseX = 0;
+let mouseY = 0;
+
+export function attachKeyboard(): () => void {
+  const down = (e: KeyboardEvent) => {
+    if (
+      e.target instanceof HTMLElement &&
+      (e.target.matches("input, textarea, select") || e.target.isContentEditable)
+    )
+      return;
+    if (PREVENT.has(e.code)) e.preventDefault();
+    if (!e.repeat) pressed.add(e.code);
+    held.add(e.code);
+  };
+  const up = (e: KeyboardEvent) => held.delete(e.code);
+  const blur = () => held.clear();
+  const mouse = (e: MouseEvent) => {
+    if (!document.pointerLockElement) return;
+    mouseX += e.movementX;
+    mouseY += e.movementY;
+  };
+  window.addEventListener("keydown", down);
+  window.addEventListener("keyup", up);
+  window.addEventListener("blur", blur);
+  window.addEventListener("mousemove", mouse);
+  return () => {
+    window.removeEventListener("keydown", down);
+    window.removeEventListener("keyup", up);
+    window.removeEventListener("blur", blur);
+    window.removeEventListener("mousemove", mouse);
+  };
+}
+
+const any = (set: Set<string>, codes: string[]) => codes.some((c) => set.has(c));
+
+/** Pure mapping, unit-tested. Screen up (W) is world -Z with the fixed camera. */
+export function keyboardToInput(h: Set<string>, p: Set<string>, b: KeyBinding): PlayerInput {
+  return {
+    moveX: (any(h, b.right) ? 1 : 0) - (any(h, b.left) ? 1 : 0),
+    moveZ: (any(h, b.down) ? 1 : 0) - (any(h, b.up) ? 1 : 0),
+    pick: any(p, b.pick),
+    interact: any(h, b.interact),
+    interactPressed: any(p, b.interact),
+    dash: any(p, b.dash),
+    lookX: 0,
+    lookY: 0,
+    forkUp: any(h, b.forkUp),
+    forkDown: any(h, b.forkDown),
+  };
+}
+
+function merge(a: PlayerInput, b: PlayerInput): PlayerInput {
+  const mx = a.moveX + b.moveX;
+  const mz = a.moveZ + b.moveZ;
+  return {
+    moveX: Math.max(-1, Math.min(1, mx)),
+    moveZ: Math.max(-1, Math.min(1, mz)),
+    pick: a.pick || b.pick,
+    interact: a.interact || b.interact,
+    interactPressed: a.interactPressed || b.interactPressed,
+    dash: a.dash || b.dash,
+    lookX: (a.lookX ?? 0) + (b.lookX ?? 0),
+    lookY: (a.lookY ?? 0) + (b.lookY ?? 0),
+    forkUp: a.forkUp === true || b.forkUp === true,
+    forkDown: a.forkDown === true || b.forkDown === true,
+    contextPressed: a.contextPressed === true || b.contextPressed === true,
+    truckPressed: a.truckPressed === true || b.truckPressed === true,
+    cameraToggle: a.cameraToggle === true || b.cameraToggle === true,
+  };
+}
+
+const padPrev: Record<number, boolean[]> = {};
+
+export function gamepadToInput(
+  pad: { axes: readonly number[]; buttons: readonly { pressed: boolean }[] },
+  idx: number,
+): PlayerInput {
+  let x = pad.axes[0] ?? 0;
+  let z = pad.axes[1] ?? 0;
+  const m = Math.hypot(x, z);
+  const DZ = 0.18;
+  if (m < DZ) {
+    x = 0;
+    z = 0;
+  } else {
+    const s = (m - DZ) / (1 - DZ) / m;
+    x *= s;
+    z *= s;
+  }
+  const btn = (i: number) => !!pad.buttons[i]?.pressed;
+  if (btn(14)) x = -1;
+  if (btn(15)) x = 1;
+  if (btn(12)) z = -1;
+  if (btn(13)) z = 1;
+  const prev = padPrev[idx] ?? [];
+  const now = pad.buttons.map((b) => b.pressed);
+  padPrev[idx] = now;
+  const edge = (i: number) => !!now[i] && !prev[i];
+  return {
+    moveX: x,
+    moveZ: z,
+    pick: edge(0), // A
+    interact: btn(2) || btn(3), // X / Y
+    interactPressed: edge(2) || edge(3),
+    dash: edge(1) || edge(5), // B / RB
+    lookX: Math.abs(pad.axes[2] ?? 0) > 0.16 ? (pad.axes[2] ?? 0) * 9 : 0,
+    lookY: Math.abs(pad.axes[3] ?? 0) > 0.16 ? (pad.axes[3] ?? 0) * 9 : 0,
+    forkUp: btn(7),
+    forkDown: btn(6),
+    contextPressed: edge(2),
+    truckPressed: edge(3),
+    cameraToggle: edge(11), // R3
+  };
+}
+
+export function connectedPads(): number {
+  if (typeof navigator === "undefined" || !navigator.getGamepads) return 0;
+  return Array.from(navigator.getGamepads()).filter(Boolean).length;
+}
+
+/** Player 1: WASD (+ arrows when solo) + pad 1. Player 2: arrows + pad 2. Players 3–4: pads 3–4. */
+export function readInputs(playerCount: number): PlayerInput[] {
+  const pads =
+    typeof navigator !== "undefined" && navigator.getGamepads
+      ? Array.from(navigator.getGamepads()).filter(Boolean)
+      : [];
+  const out: PlayerInput[] = [];
+  for (let i = 0; i < playerCount; i++) {
+    const b = BINDINGS[i];
+    let inp = b
+      ? keyboardToInput(held, pressed, b)
+      : keyboardToInput(new Set(), new Set(), (BINDINGS[0] ?? BINDINGS[1]) as KeyBinding);
+    if (playerCount === 1)
+      inp = merge(inp, keyboardToInput(held, pressed, (BINDINGS[1] ?? BINDINGS[0]) as KeyBinding));
+    const pad = pads[i];
+    if (pad) inp = merge(inp, gamepadToInput(pad, pad.index));
+    const contextKey = contextKeys[i];
+    const truckKey = truckKeys[i];
+    inp.contextPressed =
+      inp.contextPressed === true || Boolean(contextKey && pressed.has(contextKey));
+    inp.truckPressed = inp.truckPressed === true || Boolean(truckKey && pressed.has(truckKey));
+    inp.cameraToggle = inp.cameraToggle === true || (i === 0 && pressed.has("KeyC"));
+    out.push(inp);
+  }
+  if (out[0]) {
+    out[0].lookX = (out[0].lookX ?? 0) + mouseX;
+    out[0].lookY = (out[0].lookY ?? 0) + mouseY;
+  }
+  mouseX = 0;
+  mouseY = 0;
+  pressed.clear();
+  return out;
+}
+
+export function clearPressed() {
+  pressed.clear();
+  mouseX = 0;
+  mouseY = 0;
+}
