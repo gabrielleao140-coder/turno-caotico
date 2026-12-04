@@ -144,9 +144,6 @@ export function playEvents(events: GameEvent[]) {
       case "oil":
         play("drop", 0.6, 0.55);
         break;
-      case "outage":
-        play("jam", 0.8, e.on ? 0.6 : 1.3);
-        break;
       case "tick":
         play("tick", 0.6);
         break;

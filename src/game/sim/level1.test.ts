@@ -6,9 +6,8 @@ describe("Fase 1-1 · turno de 5 minutos", () => {
     expect(LEVEL_1.duration).toBe(300);
   });
 
-  it("tem três apagões, todos terminando antes do fim do turno", () => {
-    expect(LEVEL_1.outages).toHaveLength(3);
-    for (const o of LEVEL_1.outages) expect(o.at + o.duration).toBeLessThan(LEVEL_1.duration);
+  it("não tem quedas de energia programadas por tempo", () => {
+    expect(LEVEL_1.outages).toHaveLength(0);
   });
 
   it("metas de estrelas sobem em ordem", () => {

@@ -1,6 +1,6 @@
-import { Html, Billboard } from "@react-three/drei";
+import { Html } from "@react-three/drei";
 import { useFrame } from "@react-three/fiber";
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useUI } from "../store";
 import { guideDestination } from "../sim/warehouse";
@@ -73,15 +73,12 @@ function WorldSign({
 }) {
   const texture = useMemo(() => signTexture(text, "#263035", color), [text, color]);
   return (
-    <Billboard position={[x, y, z]}>
-      <mesh>
-        <planeGeometry args={[width, width / 4]} />
-        <meshBasicMaterial map={texture} transparent />
-      </mesh>
-    </Billboard>
+    <sprite position={[x, y, z]} scale={[width, width / 4, 1]}>
+      <spriteMaterial map={texture} transparent depthWrite={false} />
+    </sprite>
   );
 }
-export function WarehouseWorld() {
+export function WarehouseWorld({ splitActive = false }: { splitActive?: boolean }) {
   const texture = useMemo(() => concreteTexture(), []);
   const parts = useMemo(() => {
     const p: Part[] = [];
@@ -200,7 +197,7 @@ export function WarehouseWorld() {
         y={3}
         width={3.8}
       />
-      <AgvControl />
+      <AgvControl splitActive={splitActive} />
       {[0, 1].map((i) => (
         <AgvView key={i} index={i} />
       ))}
@@ -301,10 +298,19 @@ function AgvView({ index }: { index: number }) {
     </group>
   );
 }
-function AgvControl() {
+function AgvControl({ splitActive = false }: { splitActive?: boolean }) {
   const text = useRef<HTMLSpanElement>(null);
   const lastText = useRef("");
   const show = useUI((s) => s.screen === "game" && !s.paused && !s.tutorial);
+  const agvLevel = useUI(
+    (s) => s.onlineRun?.config.agvLevel ?? (s.testMode || s.progress.agv ? s.progress.agv : 0),
+  );
+  const labelText = agvLevel > 0 ? `AGV · nível ${agvLevel} (Oficina)` : "AGV não adquirido";
+  const spriteTex = useMemo(
+    () =>
+      splitActive ? signTexture(labelText, "#1b2226", agvLevel > 0 ? "#62cfa6" : "#f59e0b") : null,
+    [splitActive, labelText, agvLevel],
+  );
   useFrame(() => {
     const level = runtime.game?.logistics.delivery.agvLevel ?? 0;
     if (text.current) {
@@ -325,7 +331,7 @@ function AgvControl() {
         <boxGeometry args={[0.55, 0.35, 0.08]} />
         <meshStandardMaterial color="#62cfa6" emissive="#62cfa6" emissiveIntensity={0.4} />
       </mesh>
-      {show && (
+      {show && !splitActive && (
         <Html position={[0, 1.6, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: "none" }}>
           <span
             ref={text}
@@ -333,20 +339,26 @@ function AgvControl() {
           />
         </Html>
       )}
+      {show && splitActive && spriteTex && (
+        <sprite position={[0, 1.6, 0]} scale={[2.2, 0.56, 1]}>
+          <spriteMaterial map={spriteTex} transparent depthWrite={false} />
+        </sprite>
+      )}
     </group>
   );
 }
 function GuideArrow() {
   const ref = useRef<THREE.Group>(null);
   const material = useRef<THREE.MeshBasicMaterial>(null);
-  useFrame(() => {
+
+  const applyForViewer = useCallback((viewerIdx: number) => {
     const g = runtime.game;
     const o = ref.current;
     if (!g || !o) return;
     const ui = useUI.getState();
     const index =
-      ui.onlineRole !== null
-        ? ui.viewPlayer
+      runtime.splitActive || ui.onlineRole !== null
+        ? viewerIdx
         : g.logistics.truck.driver >= 0
           ? g.logistics.truck.driver
           : 0;
@@ -360,6 +372,17 @@ function GuideArrow() {
     o.position.set(p.pos.x + (dx / distance) * 2, 0.14, p.pos.z + (dz / distance) * 2);
     o.rotation.y = Math.atan2(dx, dz);
     if (material.current) material.current.color.set(DELIVERY_COLORS[target.color]);
+  }, []);
+
+  useEffect(() => {
+    runtime.viewportHooks.add(applyForViewer);
+    return () => {
+      runtime.viewportHooks.delete(applyForViewer);
+    };
+  }, [applyForViewer]);
+
+  useFrame(() => {
+    if (!runtime.splitActive) applyForViewer(useUI.getState().viewPlayer);
   });
   return (
     <group ref={ref} visible={false}>

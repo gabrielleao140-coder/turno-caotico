@@ -2,10 +2,12 @@
 // Pure TypeScript — no React, no three.js — so the rules are unit-testable.
 import { cleaningHint } from "./cleaning";
 import { T } from "./constants";
-import { PRODUCT_LABEL, RECIPES, isComponent, isProduct } from "./items";
-import type { ComponentKind, Player } from "./types";
 import type { Game } from "./game";
-import { logisticsHints } from "./logistics";
+import { PRODUCT_LABEL, RECIPES, isComponent, isProduct } from "./items";
+import { MODAL_LABEL, logisticsHints, nearestTargetPosition } from "./logistics";
+import type { ComponentKind, Player, Tile } from "./types";
+import { guideDestination, truckRear } from "./warehouse";
+import { HOUSES } from "./warehouseWorld";
 
 export interface Hint {
   /** null = a warning for the whole team; otherwise the player it talks to. */
@@ -13,6 +15,38 @@ export interface Hint {
   text: string;
   tone: "info" | "warn";
 }
+
+export type EventTargetKind =
+  | "panel"
+  | "oil"
+  | "press_sucata"
+  | "press_trash"
+  | "press_carcaca"
+  | "fefo"
+  | "truck_window"
+  | "transport";
+
+export interface EventTarget {
+  kind: EventTargetKind;
+  x: number;
+  z: number;
+  label: string;
+}
+
+export const EVENT_COLORS: Record<EventTargetKind, string> = {
+  panel: "#fbbf24",
+  oil: "#c084fc",
+  press_sucata: "#f87171",
+  press_trash: "#ef4444",
+  press_carcaca: "#fb923c",
+  fefo: "#38bdf8",
+  truck_window: "#fb923c",
+  transport: "#f43f5e",
+};
+
+export const FEFO_WARN_SECONDS = 30;
+export const TRUCK_WINDOW_WARN_SECONDS = 30;
+export const TRANSPORT_WARN_SECONDS = 25;
 
 /** Shown while the countdown runs: how to read the board. */
 export const START_TIP =
@@ -23,6 +57,246 @@ const COMPONENT_LABEL: Record<ComponentKind, string> = {
   placa_soldada: "placa soldada",
   bateria: "bateria",
 };
+
+function nearestTile(g: Game, x: number, z: number, pred: (t: Tile) => boolean): Tile | null {
+  let best: Tile | null = null;
+  let bestDist = Infinity;
+  for (const t of g.tiles) {
+    if (!pred(t)) continue;
+    const d = Math.hypot(t.x - x, t.z - z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = t;
+    }
+  }
+  return best;
+}
+
+function hasPowerIssue(g: Game): boolean {
+  return g.extra.blackout > 0 || g.extra.zones.some((z) => z.state === "apagada");
+}
+
+function carriedWarehouseCargoId(g: Game, playerId: number): number {
+  const s = g.logistics;
+  const w = s.workers[playerId];
+  if (!w) return -1;
+  if (w.carrying >= 0) return w.carrying;
+  if (w.vehicle === "empilhadeira" && s.forklift.driver === playerId) return s.forklift.cargo;
+  if (w.jack >= 0) return s.jacks[w.jack]?.cargo ?? -1;
+  return -1;
+}
+
+/**
+ * Current most urgent event target for `playerId`, in strict priority order:
+ * 1. Power outage or extinguished luminaire -> electrical panel ("Ligar o quadro")
+ * 2. Oil spill -> nearest active spill ("Limpar óleo")
+ * 3. Jammed press / sucata (player holding sucata -> trash; else -> sucata) or overheating carcaça -> press
+ * 4. Phases 2 & 3 -> expiring FEFO pallet, closing truck window, or cargo losing transport
+ * Returns null when no urgent event is active.
+ */
+export function eventTargets(g: Game, playerId: number): EventTarget | null {
+  if (g.phase !== "playing") return null;
+  const p = g.players.find((pl) => pl.id === playerId) ?? g.players[playerId];
+  if (!p) return null;
+
+  // 1. Luminária apagada ou apagão geral -> quadro de energia
+  if (hasPowerIssue(g)) {
+    const panel = nearestTile(g, p.pos.x, p.pos.z, (t) => t.kind === "panel");
+    if (panel) return { kind: "panel", x: panel.x, z: panel.z, label: "Ligar o quadro" };
+  }
+
+  // 2. Óleo no chão -> poça mais próxima
+  const activeOil = g.oil.filter((o) => o.t > 0);
+  if (activeOil.length > 0) {
+    const available = activeOil.filter((o) => o.cleaner === undefined || o.cleaner === p.id);
+    const pool = available.length > 0 ? available : activeOil;
+    let bestOil = pool[0]!;
+    let bestDist = Math.hypot(bestOil.x - p.pos.x, bestOil.z - p.pos.z);
+    for (let i = 1; i < pool.length; i++) {
+      const o = pool[i]!;
+      const d = Math.hypot(o.x - p.pos.x, o.z - p.pos.z);
+      if (d < bestDist) {
+        bestDist = d;
+        bestOil = o;
+      }
+    }
+    return { kind: "oil", x: bestOil.x, z: bestOil.z, label: "Limpar óleo" };
+  }
+
+  // 3. Prensa travada (sucata) ou carcaça virando sucata
+  if (p.held?.kind === "sucata") {
+    const trash = nearestTile(g, p.pos.x, p.pos.z, (t) => t.kind === "trash");
+    if (trash) return { kind: "press_trash", x: trash.x, z: trash.z, label: "Levar à lixeira" };
+  }
+  const jammedPress = nearestTile(
+    g,
+    p.pos.x,
+    p.pos.z,
+    (t) => t.kind === "press" && (t.state === "jammed" || t.item?.kind === "sucata"),
+  );
+  if (jammedPress) {
+    return { kind: "press_sucata", x: jammedPress.x, z: jammedPress.z, label: "Tirar sucata" };
+  }
+  let floorSucata: { x: number; z: number } | null = null;
+  let floorDist = Infinity;
+  for (const it of g.items.values()) {
+    if (!it.onFloor || it.kind !== "sucata") continue;
+    const d = Math.hypot(it.pos.x - p.pos.x, it.pos.z - p.pos.z);
+    if (d < floorDist) {
+      floorDist = d;
+      floorSucata = { x: it.pos.x, z: it.pos.z };
+    }
+  }
+  if (floorSucata) {
+    return { kind: "press_sucata", x: floorSucata.x, z: floorSucata.z, label: "Pegar sucata" };
+  }
+  const warnPress = nearestTile(
+    g,
+    p.pos.x,
+    p.pos.z,
+    (t) => t.kind === "press" && t.item?.kind === "carcaca" && t.overtime >= T.PRESS_WARN,
+  );
+  if (warnPress) {
+    return { kind: "press_carcaca", x: warnPress.x, z: warnPress.z, label: "Tirar carcaça" };
+  }
+
+  // 4. Fases 2 e 3
+  if (g.level.mode === "warehouse") {
+    const s = g.logistics;
+    const d = s.delivery;
+    const w = s.workers[p.id];
+
+    const urgentOrders = d.orders
+      .filter(
+        (o) =>
+          o.status !== "empty" &&
+          o.deadline > 0 &&
+          o.deadline - g.time <= TRUCK_WINDOW_WARN_SECONDS,
+      )
+      .sort((a, b) => a.deadline - b.deadline);
+    const urgentOrder = urgentOrders[0] ?? null;
+
+    const activePallets = s.cargo
+      .filter(
+        (c) =>
+          c.size === "palete" &&
+          c.status !== "expedido" &&
+          c.status !== "distribuido" &&
+          c.deadline > 0,
+      )
+      .sort((a, b) => a.deadline - b.deadline || a.id - b.id);
+    const firstFefo = activePallets[0] ?? null;
+    const urgentFefo =
+      firstFefo && firstFefo.deadline - g.time <= FEFO_WARN_SECONDS ? firstFefo : null;
+
+    if (!urgentOrder && !urgentFefo) return null;
+
+    const guide = guideDestination(g, p.id);
+    const nav = nearestTargetPosition(g, p.id);
+    const carryingOrder =
+      (d.held[p.id] ?? -1) >= 0 || (w?.vehicle === "caminhao" && d.truckCargo.length > 0);
+    const orderRem = urgentOrder ? urgentOrder.deadline - g.time : Infinity;
+    const fefoRem = urgentFefo ? urgentFefo.deadline - g.time : Infinity;
+
+    const pickTruckWindow = (): EventTarget | null => {
+      if (!urgentOrder) return null;
+      if (guide) return { kind: "truck_window", x: guide.x, z: guide.z, label: "Janela fechando" };
+      if (urgentOrder.status === "truck") {
+        const rear = truckRear(g);
+        return { kind: "truck_window", x: rear.x, z: rear.z, label: "Janela fechando" };
+      }
+      if (urgentOrder.status === "counter" || urgentOrder.status === "floor") {
+        return {
+          kind: "truck_window",
+          x: urgentOrder.x,
+          z: urgentOrder.z,
+          label: "Janela fechando",
+        };
+      }
+      const house =
+        HOUSES.filter((h) => h.color === urgentOrder.color).sort(
+          (a, b) =>
+            Math.hypot(a.doorX - p.pos.x, a.doorZ - p.pos.z) -
+            Math.hypot(b.doorX - p.pos.x, b.doorZ - p.pos.z),
+        )[0] ?? HOUSES[0];
+      return {
+        kind: "truck_window",
+        x: house.doorX,
+        z: house.doorZ,
+        label: "Janela fechando",
+      };
+    };
+
+    const pickFefo = (): EventTarget | null => {
+      if (!urgentFefo) return null;
+      if (nav) {
+        return {
+          kind: "fefo",
+          x: nav.x,
+          z: nav.z,
+          label: urgentFefo.storedOnce ? "Expedir FEFO" : "Palete FEFO",
+        };
+      }
+      let targetCargo = urgentFefo;
+      if (urgentFefo.slot >= 0) {
+        const slot = s.slots[urgentFefo.slot];
+        if (slot && slot.kind === "bloco") {
+          const blockers = s.slots
+            .filter(
+              (q) =>
+                q.kind === "bloco" &&
+                q.product === slot.product &&
+                q.col === slot.col &&
+                q.cargo >= 0 &&
+                (q.depth < slot.depth || (q.depth === slot.depth && q.level > slot.level)),
+            )
+            .sort((a, b) => a.depth - b.depth || b.level - a.level);
+          const blockerCargo = blockers[0]
+            ? s.cargo.find((c) => c.id === blockers[0]!.cargo)
+            : undefined;
+          if (blockerCargo) targetCargo = blockerCargo;
+        }
+      }
+      return { kind: "fefo", x: targetCargo.x, z: targetCargo.z, label: "Palete FEFO" };
+    };
+
+    if (carryingOrder && urgentOrder) return pickTruckWindow();
+    if (nav && urgentFefo && (!carryingOrder || fefoRem <= orderRem)) return pickFefo();
+    if (orderRem <= fefoRem && urgentOrder) return pickTruckWindow();
+    return pickFefo();
+  }
+
+  if (g.level.mode === "distribution") {
+    const s = g.logistics;
+    const urgent = s.cargo
+      .filter(
+        (c) =>
+          c.status !== "distribuido" &&
+          c.status !== "expedido" &&
+          c.deadline > 0 &&
+          c.deadline - g.time <= TRANSPORT_WARN_SECONDS,
+      )
+      .sort((a, b) => a.deadline - b.deadline || a.id - b.id)[0];
+    if (!urgent) return null;
+
+    const heldId = carriedWarehouseCargoId(g, p.id);
+    if (heldId >= 0) {
+      const carried = s.cargo.find((c) => c.id === heldId);
+      const zone = carried ? s.zones.find((z) => z.modal === carried.modal) : undefined;
+      if (carried && zone) {
+        return {
+          kind: "transport",
+          x: zone.x,
+          z: zone.z,
+          label: `Modal ${MODAL_LABEL[carried.modal]}`,
+        };
+      }
+    }
+    return { kind: "transport", x: urgent.x, z: urgent.z, label: "Carga perdendo prazo" };
+  }
+
+  return null;
+}
 
 /**
  * The component that completes an assembly bench holding `have`.
@@ -43,6 +317,10 @@ export function wantedComponent(g: Game, have: ComponentKind): ComponentKind | n
 
 /** Team-wide hazards, most urgent first. Only one is shown at a time. */
 function sharedHint(g: Game): Hint | null {
+  if (g.extra.blackout > 0)
+    return { player: null, text: "Apagão geral! Religue o quadro elétrico", tone: "warn" };
+  if (g.extra.zones.some((z) => z.state === "apagada"))
+    return { player: null, text: "Luminária apagada! Religue o quadro elétrico", tone: "warn" };
   if (g.tiles.some((t) => t.kind === "press" && t.state === "jammed"))
     return { player: null, text: "Prensa travada! Leve a sucata à lixeira", tone: "warn" };
   if (
@@ -51,8 +329,6 @@ function sharedHint(g: Game): Hint | null {
     )
   )
     return { player: null, text: "Carcaça virando sucata — tire da prensa!", tone: "warn" };
-  if (g.outage)
-    return { player: null, text: "Sem energia: prensa, solda e esteira paradas", tone: "warn" };
   if (!g.door.open)
     return { player: null, text: "Porta automática fechada — espere abrir", tone: "info" };
   const runOver = g.players.some(
@@ -61,7 +337,7 @@ function sharedHint(g: Game): Hint | null {
   if (runOver)
     return { player: null, text: "Empilhadeira chegando — saia da faixa amarela", tone: "warn" };
   if (g.oil.length)
-    return { player: null, text: "Óleo no chão: o controle escorrega", tone: "info" };
+    return { player: null, text: "Óleo no chão: limpe a poça para não escorregar", tone: "warn" };
   return null;
 }
 
@@ -118,8 +394,38 @@ export function playerHint(g: Game, p: Player, localControls = false): string {
 
 /** What the HUD shows this frame: at most one team warning, plus one step per player. */
 export function nextHints(g: Game, focusPlayer?: number, localControls = false): Hint[] {
-  if (g.level.mode && g.level.mode !== "production")
-    return logisticsHints(g, focusPlayer, localControls);
+  if (g.level.mode && g.level.mode !== "production") {
+    const base = logisticsHints(g, focusPlayer, localControls);
+    if (g.phase !== "playing") return base;
+    const out: Hint[] = [];
+    if (g.extra.blackout > 0) {
+      out.push({ player: null, text: "Apagão geral! Religue o quadro elétrico", tone: "warn" });
+    } else if (g.extra.zones.some((z) => z.state === "apagada")) {
+      out.push({
+        player: null,
+        text: "Luminária apagada! Religue o quadro elétrico",
+        tone: "warn",
+      });
+    }
+    for (const h of base) {
+      if (h.player === null) {
+        if (out.length === 0) out.push(h);
+        continue;
+      }
+      const et = eventTargets(g, h.player);
+      if (et && et.kind !== "panel") {
+        const prefix = et.label;
+        out.push({
+          player: h.player,
+          text: h.text.includes(prefix) ? h.text : `${prefix} · ${h.text}`,
+          tone: "warn",
+        });
+      } else {
+        out.push(h);
+      }
+    }
+    return out;
+  }
   if (g.phase !== "playing") return [{ player: null, text: START_TIP, tone: "info" }];
   const out: Hint[] = [];
   const shared = sharedHint(g);

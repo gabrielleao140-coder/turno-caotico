@@ -140,7 +140,7 @@ function OilFx() {
         if (o) {
           m.position.set(o.x, 0.012, o.z);
           m.scale.setScalar(Math.max(0.02, 1 - (o.cleanProgress ?? 0) * 0.95));
-          (m.material as THREE.MeshStandardMaterial).opacity = Math.min(1, o.t / 2);
+          (m.material as THREE.MeshStandardMaterial).opacity = 1;
         }
       }
       if (ring) {
@@ -188,45 +188,6 @@ function OilFx() {
   );
 }
 
-function OutageFx({ game }: { game: Game }) {
-  const zone = game.level.outages[0];
-  const shade = useRef<THREE.MeshBasicMaterial>(null);
-  const siren = useRef<THREE.PointLight>(null);
-  const amount = useRef(0);
-  useFrame((state, delta) => {
-    const g = runtime.game;
-    if (!g) return;
-    if (!g.outage && amount.current < 1e-4) {
-      if (amount.current !== 0) {
-        amount.current = 0;
-        if (shade.current) shade.current.opacity = 0;
-        if (siren.current) siren.current.intensity = 0;
-      }
-      return;
-    }
-    amount.current +=
-      ((g.outage ? 1 : 0) - amount.current) * (1 - Math.exp(-6 * Math.min(delta, 0.05)));
-    if (shade.current) shade.current.opacity = amount.current * 0.55;
-    if (siren.current) {
-      siren.current.intensity = amount.current * 6;
-      const a = state.clock.elapsedTime * 5;
-      siren.current.position.set(3.5 + Math.cos(a) * 2, 2.2, 4.5 + Math.sin(a) * 2);
-    }
-  });
-  if (!zone) return null;
-  const cx = (zone.x0 + zone.x1 - 1) / 2;
-  const wdt = zone.x1 - zone.x0;
-  return (
-    <group>
-      <mesh position={[cx, 1.6, (game.h - 1) / 2]} renderOrder={10}>
-        <boxGeometry args={[wdt, 0.02, game.h]} />
-        <meshBasicMaterial ref={shade} color="#05070a" transparent opacity={0} depthWrite={false} />
-      </mesh>
-      <pointLight ref={siren} color="#ff3a2a" distance={9} intensity={0} />
-    </group>
-  );
-}
-
 export function Fx({ game }: { game: Game }) {
   return (
     <group>
@@ -236,7 +197,6 @@ export function Fx({ game }: { game: Game }) {
           <MachineFx key={t.x + "," + t.z} tile={t} />
         ))}
       <OilFx />
-      <OutageFx game={game} />
     </group>
   );
 }

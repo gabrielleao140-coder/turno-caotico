@@ -6,6 +6,8 @@ export interface KeyBinding {
   down: string[];
   left: string[];
   right: string[];
+  lookLeft: string[];
+  lookRight: string[];
   pick: string[];
   interact: string[];
   dash: string[];
@@ -19,6 +21,8 @@ export const BINDINGS: KeyBinding[] = [
     down: ["KeyS"],
     left: ["KeyA"],
     right: ["KeyD"],
+    lookLeft: [],
+    lookRight: [],
     pick: ["Space"],
     interact: ["KeyE"],
     dash: ["ShiftLeft", "KeyQ"],
@@ -30,6 +34,8 @@ export const BINDINGS: KeyBinding[] = [
     down: ["ArrowDown"],
     left: ["ArrowLeft"],
     right: ["ArrowRight"],
+    lookLeft: ["Comma"],
+    lookRight: ["Period"],
     pick: ["KeyK", "Numpad1", "Enter"],
     interact: ["KeyL", "Numpad2"],
     dash: ["KeyJ", "Numpad3", "ShiftRight"],
@@ -81,6 +87,7 @@ const any = (set: Set<string>, codes: string[]) => codes.some((c) => set.has(c))
 
 /** Pure mapping, unit-tested. Screen up (W) is world -Z with the fixed camera. */
 export function keyboardToInput(h: Set<string>, p: Set<string>, b: KeyBinding): PlayerInput {
+  const lx = ((any(h, b.lookRight) ? 1 : 0) - (any(h, b.lookLeft) ? 1 : 0)) * 9;
   return {
     moveX: (any(h, b.right) ? 1 : 0) - (any(h, b.left) ? 1 : 0),
     moveZ: (any(h, b.down) ? 1 : 0) - (any(h, b.up) ? 1 : 0),
@@ -88,7 +95,7 @@ export function keyboardToInput(h: Set<string>, p: Set<string>, b: KeyBinding): 
     interact: any(h, b.interact),
     interactPressed: any(p, b.interact),
     dash: any(p, b.dash),
-    lookX: 0,
+    lookX: lx === 0 ? 0 : lx,
     lookY: 0,
     forkUp: any(h, b.forkUp),
     forkDown: any(h, b.forkDown),

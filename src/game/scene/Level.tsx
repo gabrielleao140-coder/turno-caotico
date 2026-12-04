@@ -284,8 +284,7 @@ function Press({ tile }: { tile: Tile }) {
   const lastColor = useRef("");
   useFrame((state) => {
     if (!ram.current) return;
-    const working =
-      tile.item?.kind === "chapa" && tile.state === "working" && !runtime.game?.outage;
+    const working = tile.item?.kind === "chapa" && tile.state === "working";
     const t = state.clock.elapsedTime;
     const y = working ? 1.45 + Math.cos(t * 5) * 0.25 : 1.78;
     ram.current.position.y += (y - ram.current.position.y) * 0.3;

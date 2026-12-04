@@ -4,6 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { requiredEpi } from "../epi";
 import type { LightZone } from "../lighting";
+import { T } from "../sim/constants";
 import { manualTime, type Game } from "../sim/game";
 import type { DockCycle } from "../sim/evolution";
 import type { Tile } from "../sim/types";
@@ -11,6 +12,7 @@ import { MODELS, useFitted } from "./models";
 import { signTexture } from "./textures";
 import { runtime } from "./runtime";
 import { useUI } from "../store";
+import { hasPowerPanelIssue, panelIndicatorState, panelLeverAngle } from "./characterAction";
 
 // Shared scene palette; no DOM style colours are introduced here.
 const PALETTE = {
@@ -38,12 +40,6 @@ function barFgMat(color: string) {
 
 const LAMP_GEO = new THREE.BoxGeometry(0.6, 0.05, 0.16);
 const SHADE_GEO = new THREE.CircleGeometry(1.25, 16);
-const PANEL_BOX_GEO = new THREE.BoxGeometry(0.2, 0.3, 0.07);
-const PANEL_BOX_MAT = new THREE.MeshStandardMaterial({
-  color: PALETTE.metal,
-  emissive: PALETTE.cyan,
-  emissiveIntensity: 0.35,
-});
 const RING_GEO = new THREE.RingGeometry(0.42, 0.46, 20);
 const WARN_GEO = new THREE.PlaneGeometry(0.65, 0.24);
 
@@ -147,16 +143,11 @@ function Luminaire({ zone, lowFx }: { zone: LightZone; lowFx: boolean }) {
           side={THREE.DoubleSide}
         />
       </mesh>
-      <mesh geometry={PANEL_BOX_GEO} material={PANEL_BOX_MAT} position={[0, 0.5, 0.65]} />
       {blinking && (
         <group position={[0, 2.7, 0]}>
           <Sparkles count={4} scale={0.5} speed={1.5} size={3} color={PALETTE.yellow} />
         </group>
       )}
-      <CircularProgress
-        position={[0, 1.1, 0.65]}
-        fraction={() => (runtime.game?.extra.zones[zone.id]?.repair ?? 0) / 2}
-      />
     </group>
   );
 }
@@ -229,15 +220,15 @@ function StationJuice({ tile, lowFx }: { tile: Tile; lowFx: boolean }) {
           </mesh>
         </group>
       )}
-      {!lowFx && working && (tile.kind === "weld" || tile.kind === "press") && (
+      {!lowFx && working && tile.kind === "press" && (
         <group position={[0, 1.4, 0]}>
           <Sparkles
             count={runtime.game?.extra.reduced ? 4 : 8}
-            scale={[0.6, tile.kind === "press" ? 0.9 : 0.4, 0.6]}
-            speed={tile.kind === "press" ? 0.4 : 2}
-            size={tile.kind === "press" ? 5 : 3}
-            opacity={tile.kind === "press" ? 0.3 : 1}
-            color={tile.kind === "press" ? PALETTE.white : PALETTE.yellow}
+            scale={[0.6, 0.9, 0.6]}
+            speed={0.4}
+            size={5}
+            opacity={0.3}
+            color={PALETTE.white}
           />
         </group>
       )}
@@ -406,6 +397,173 @@ function Vehicle({
     </group>
   );
 }
+function ElectricalPanel({
+  tile,
+  showLabel,
+  sign,
+  lowFx,
+}: {
+  tile: Tile;
+  showLabel: boolean;
+  sign: THREE.Texture;
+  lowFx: boolean;
+}) {
+  const leverRef = useRef<THREE.Group>(null);
+  const redLedRef = useRef<THREE.MeshStandardMaterial>(null);
+  const greenLedRef = useRef<THREE.MeshStandardMaterial>(null);
+  const flashRef = useRef<THREE.PointLight>(null);
+  const wasIssueRef = useRef(false);
+  const burstLeftRef = useRef(0);
+  const burstVisibleRef = useRef(false);
+  const [showBurst, setShowBurst] = useState(false);
+
+  useFrame((state, delta) => {
+    const g = runtime.game;
+    if (!g) return;
+    const dt = Math.min(delta, 0.05);
+    const hasIssue = hasPowerPanelIssue(g);
+    const reduced = g.extra.reduced;
+
+    if (wasIssueRef.current && !hasIssue) {
+      burstLeftRef.current = 0.45;
+    }
+    wasIssueRef.current = hasIssue;
+
+    if (burstLeftRef.current > 0) {
+      burstLeftRef.current = Math.max(0, burstLeftRef.current - dt);
+    }
+    const burstFrac = burstLeftRef.current / 0.45;
+    const nextBurst = !lowFx && burstFrac > 0;
+    if (nextBurst !== burstVisibleRef.current) {
+      burstVisibleRef.current = nextBurst;
+      setShowBurst(nextBurst);
+    }
+    if (flashRef.current) {
+      flashRef.current.intensity = !lowFx && !reduced && burstFrac > 0 ? burstFrac * 4.5 : 0;
+    }
+
+    if (leverRef.current) {
+      leverRef.current.rotation.x = panelLeverAngle(
+        hasIssue,
+        g.extra.panelRepair,
+        T.PANEL_REPAIR_TIME,
+      );
+    }
+
+    const indicator = panelIndicatorState(hasIssue);
+    if (redLedRef.current) {
+      const pulse =
+        indicator === "red"
+          ? reduced
+            ? 1.8
+            : 1.6 + Math.sin(state.clock.elapsedTime * 7) * 0.7
+          : 0.08;
+      redLedRef.current.emissiveIntensity = pulse;
+      redLedRef.current.color.set(indicator === "red" ? PALETTE.red : "#552020");
+    }
+    if (greenLedRef.current) {
+      greenLedRef.current.emissiveIntensity = indicator === "green" ? 2.2 : 0.08;
+      greenLedRef.current.color.set(indicator === "green" ? "#3ecf8e" : "#1c3d2d");
+    }
+  });
+
+  return (
+    <group position={[tile.x, 0, tile.z]}>
+      {/* Grounding stand */}
+      <BoxPart position={[0, 0.22, -0.04]} size={[0.32, 0.44, 0.24]} color="#4e585f" />
+      {/* Cabinet outer frame & dark recessed back */}
+      <BoxPart position={[0, 0.94, -0.06]} size={[0.72, 1.0, 0.2]} color="#95a0a8" />
+      <BoxPart position={[0, 0.94, 0.05]} size={[0.58, 0.86, 0.04]} color="#5f6a72" />
+      {[-0.33, 0.33].map((x) => (
+        <BoxPart key={x} position={[x, 0.94, 0.09]} size={[0.06, 1.0, 0.14]} color="#a7b1b8" />
+      ))}
+      <BoxPart position={[0, 1.41, 0.09]} size={[0.72, 0.06, 0.14]} color="#a7b1b8" />
+      <BoxPart position={[0, 0.47, 0.09]} size={[0.72, 0.06, 0.14]} color="#a7b1b8" />
+
+      {/* Hinged open cabinet door on the left */}
+      <group position={[-0.36, 0.94, 0.16]} rotation-y={-2.05}>
+        <BoxPart position={[0.29, 0, 0]} size={[0.58, 0.94, 0.035]} color="#8d98a1" />
+      </group>
+
+      {/* Upper breaker switches */}
+      {[
+        [-0.17, 1.24, "#889199"],
+        [0, 1.24, "#6f7880"],
+        [0.17, 1.24, PALETTE.yellow],
+        [-0.17, 1.09, "#7d868e"],
+        [0, 1.09, PALETTE.red],
+        [0.17, 1.09, PALETTE.yellow],
+      ].map(([x, y, c], i) => (
+        <BoxPart
+          key={i}
+          position={[x as number, y as number, 0.1]}
+          size={[0.11, 0.09, 0.07]}
+          color={c as string}
+        />
+      ))}
+
+      {/* Red & Green status LEDs on top bezel */}
+      <mesh position={[-0.14, 1.41, 0.17]}>
+        <sphereGeometry args={[0.036, 10, 8]} />
+        <meshStandardMaterial ref={redLedRef} color={PALETTE.red} emissive={PALETTE.red} />
+      </mesh>
+      <mesh position={[0.14, 1.41, 0.17]}>
+        <sphereGeometry args={[0.036, 10, 8]} />
+        <meshStandardMaterial ref={greenLedRef} color="#3ecf8e" emissive="#3ecf8e" />
+      </mesh>
+
+      {/* Main breaker housing & vertical busbars */}
+      <BoxPart position={[-0.05, 0.74, 0.09]} size={[0.04, 0.44, 0.04]} color={PALETTE.red} />
+      <BoxPart position={[0.05, 0.74, 0.09]} size={[0.04, 0.44, 0.04]} color={PALETTE.yellow} />
+      <BoxPart position={[0, 0.74, 0.13]} size={[0.22, 0.26, 0.12]} color="#bcc4cb" />
+
+      {/* Synchronized Red Lever */}
+      <group ref={leverRef} position={[0, 0.74, 0.19]}>
+        {[-0.08, 0.08].map((x) => (
+          <mesh key={x} position={[x, 0, 0.09]} castShadow>
+            <boxGeometry args={[0.032, 0.036, 0.19]} />
+            <meshStandardMaterial color="#e53935" roughness={0.35} />
+          </mesh>
+        ))}
+        <mesh position={[0, 0, 0.19]} castShadow>
+          <boxGeometry args={[0.22, 0.048, 0.055]} />
+          <meshStandardMaterial color="#e53935" roughness={0.3} />
+        </mesh>
+      </group>
+
+      {showBurst && (
+        <group position={[0, 0.82, 0.34]}>
+          <Sparkles
+            count={runtime.game?.extra.reduced ? 4 : 14}
+            scale={[0.55, 0.55, 0.4]}
+            speed={3.2}
+            size={4.5}
+            color="#55e6ff"
+          />
+        </group>
+      )}
+      <pointLight
+        ref={flashRef}
+        position={[0, 1.0, 0.52]}
+        color="#d8f6ff"
+        intensity={0}
+        distance={5}
+        decay={2}
+      />
+
+      <CircularProgress
+        position={[0, 2.0, 0]}
+        fraction={() => (runtime.game?.extra.panelRepair ?? 0) / T.PANEL_REPAIR_TIME}
+      />
+      {showLabel && (
+        <sprite position={[0, 1.72, 0]} scale={[1.05, 0.33, 1]} renderOrder={10}>
+          <spriteMaterial map={sign} depthTest={false} transparent />
+        </sprite>
+      )}
+    </group>
+  );
+}
+
 export function EvolutionScene({ game, lowFx = false }: { game: Game; lowFx?: boolean }) {
   const showLabels = useUI((s) => !s.paused && s.screen === "game");
   const signs = useMemo(
@@ -430,28 +588,26 @@ export function EvolutionScene({ game, lowFx = false }: { game: Game; lowFx?: bo
         ))}
       {game.tiles
         .filter((t) => t.kind === "cabinet" || t.kind === "panel")
-        .map((t) => (
-          <group key={`${t.x},${t.z}`} position={[t.x, 0, t.z]}>
-            <BoxPart
-              position={[0, 0.7, 0]}
-              size={[0.7, 1.4, 0.5]}
-              color={t.kind === "cabinet" ? PALETTE.cyan : PALETTE.metal}
+        .map((t) =>
+          t.kind === "panel" ? (
+            <ElectricalPanel
+              key={`${t.x},${t.z}`}
+              tile={t}
+              showLabel={showLabels}
+              sign={signs.panel}
+              lowFx={lowFx}
             />
-            {showLabels && (
-              <sprite
-                position={[0, 1.65, 0]}
-                scale={[t.kind === "cabinet" ? 0.8 : 1.05, t.kind === "cabinet" ? 0.25 : 0.33, 1]}
-                renderOrder={10}
-              >
-                <spriteMaterial
-                  map={t.kind === "cabinet" ? signs.cabinet : signs.panel}
-                  depthTest={false}
-                  transparent
-                />
-              </sprite>
-            )}
-          </group>
-        ))}
+          ) : (
+            <group key={`${t.x},${t.z}`} position={[t.x, 0, t.z]}>
+              <BoxPart position={[0, 0.7, 0]} size={[0.7, 1.4, 0.5]} color={PALETTE.cyan} />
+              {showLabels && (
+                <sprite position={[0, 1.65, 0]} scale={[0.8, 0.25, 1]} renderOrder={10}>
+                  <spriteMaterial map={signs.cabinet} depthTest={false} transparent />
+                </sprite>
+              )}
+            </group>
+          ),
+        )}
     </group>
   );
 }

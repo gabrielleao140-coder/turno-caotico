@@ -7,8 +7,10 @@ import {
   boardCargo,
   awardDelivery,
   infraction,
+  notice,
   type Evolution,
 } from "./evolution";
+import { restoreLight } from "../lighting";
 import { createLogistics, stepLogistics, type LogisticsState } from "./logistics";
 import { stepCleaning } from "./cleaning";
 import { ITEM_Y, T } from "./constants";
@@ -63,7 +65,6 @@ export interface Game {
   score: number;
   combo: number;
   stats: GameStats;
-  outage: boolean;
   itemsVersion: number;
   events: GameEvent[];
   // internal
@@ -202,7 +203,6 @@ export function createGame(level: LevelDef, playerCount: number, seed = level.se
       maxCombo: 0,
       deliveredByProduct: { lanterna: 0, radio: 0, controle: 0 },
     },
-    outage: false,
     itemsVersion: 0,
     events: [],
     nextItemId: 1,
@@ -262,13 +262,6 @@ export function drainEvents(g: Game): GameEvent[] {
   const e = g.events;
   g.events = [];
   return e;
-}
-
-function inOutage(g: Game, t: Tile) {
-  return false;
-  /* Legacy timed outage only affects visibility, never blocks operation.
-  if (!g.outage) return false;
-  return g.level.outages.some((o) => t.x >= o.x0 && t.x < o.x1); */
 }
 
 // ---------- orders ----------
@@ -609,7 +602,7 @@ function stepPlayers(g: Game, dt: number, inputs: PlayerInput[], canAct: boolean
     if (inp.pick) handlePick(g, p);
     if (inp.dash) handleDash(g, p);
     const tt = p.target >= 0 ? g.tiles[p.target] : undefined;
-    if (inp.interact && !p.held && tt && isManual(tt) && manualReady(tt) && !inOutage(g, tt)) {
+    if (inp.interact && !p.held && tt && isManual(tt) && manualReady(tt)) {
       protectStation(g, p.id, tt);
       tt.operated = true;
       p.working = true;
@@ -660,10 +653,9 @@ export function manualTime(t: Tile): number {
 function stepMachines(g: Game, dt: number) {
   for (const t of g.tiles) {
     t.pulse = Math.max(0, t.pulse - dt * 1.5);
-    const off = inOutage(g, t);
     switch (t.kind) {
       case "press": {
-        if (!t.item || off) break;
+        if (!t.item) break;
         if (t.item.kind === "chapa") {
           t.state = "working";
           const before = t.progress;
@@ -695,7 +687,7 @@ function stepMachines(g: Game, dt: number) {
         break;
       }
       case "labeler": {
-        if (!t.item || t.item.label || off) break;
+        if (!t.item || t.item.label) break;
         t.state = "working";
         t.progress += dt * workSpeed(g, t);
         if (t.progress >= T.LABEL_TIME) {
@@ -753,7 +745,7 @@ function stepConveyors(g: Game, dt: number) {
     return db - da;
   });
   for (const t of belts) {
-    if (inOutage(g, t) || !t.item || !t.dir) continue;
+    if (!t.item || !t.dir) continue;
     const next = tileAt(g, t.x + t.dir.dx, t.z + t.dir.dz);
     const nextFree = !!next && next.kind === "conveyor" && !next.item;
     const cap = nextFree ? 1 : 0.5;
@@ -766,7 +758,7 @@ function stepConveyors(g: Game, dt: number) {
     }
   }
   for (const t of g.tiles) {
-    if (t.kind !== "spawner" || !t.dir || inOutage(g, t)) continue;
+    if (t.kind !== "spawner" || !t.dir) continue;
     g.spawnIn -= dt;
     if (g.spawnIn > 0) continue;
     const first = tileAt(g, t.x + t.dir.dx, t.z + t.dir.dz);
@@ -933,18 +925,74 @@ function stepEvents(g: Game, dt: number) {
     if (g.orders.length === 0) g.nextOrderIn = Math.min(g.nextOrderIn, 1.5);
   }
   stepOil(g, dt);
-  // Power outage
-  const out = g.level.outages.some((o) => g.time >= o.at && g.time < o.at + o.duration);
-  if (out !== g.outage) {
-    g.outage = out;
-    emit(g, { type: "outage", on: out });
+}
+
+export function stepPowerPanel(g: Game, dt: number, inputs: PlayerInput[]) {
+  const e = g.extra;
+  const hasIssue = e.blackout > 0 || e.zones.some((z) => z.strikes > 0);
+  let panelTile: Tile | undefined;
+  let operator: Player | undefined;
+  let pressedNormal = false;
+
+  for (const p of g.players) {
+    const w = g.logistics.workers[p.id];
+    if (w?.vehicle || p.stunT > 0) continue;
+    const inp = inputs[p.id];
+    if (!inp || (!inp.interact && !inp.interactPressed)) continue;
+    const targeted = (p.target >= 0 ? g.tiles[p.target] : undefined) ?? targetTile(g, p);
+    const tt =
+      targeted?.kind === "panel"
+        ? targeted
+        : !targeted
+          ? g.tiles.find(
+              (t) => t.kind === "panel" && Math.hypot(t.x - p.pos.x, t.z - p.pos.z) <= 1.25,
+            )
+          : undefined;
+    if (tt?.kind !== "panel") continue;
+    panelTile = tt;
+    if (hasIssue) {
+      if (inp.interact) {
+        operator = p;
+        break;
+      }
+    } else if (
+      inp.interactPressed ||
+      (inp.interact && !e.notices.some((n) => n.text.includes("Energia restaurada")))
+    ) {
+      pressedNormal = true;
+    }
+  }
+
+  if (!hasIssue) {
+    e.panelRepair = 0;
+    if (pressedNormal && panelTile) notice(g, "Energia normal", panelTile.x, panelTile.z, true);
+    return;
+  }
+
+  if (!operator || !panelTile) {
+    e.panelRepair = 0;
+    return;
+  }
+
+  operator.working = true;
+  e.panelRepair += dt;
+  if (e.panelRepair >= T.PANEL_REPAIR_TIME) {
+    for (const z of e.zones) restoreLight(z, true);
+    e.blackout = 0;
+    e.panelRepair = 0;
+    notice(
+      g,
+      `${e.workers[operator.id]?.name ?? "Equipe"}: energia restaurada`,
+      panelTile.x,
+      panelTile.z,
+      true,
+    );
+    emit(g, { type: "ready", x: panelTile.x, z: panelTile.z });
   }
 }
 
 export function stepOil(g: Game, dt: number) {
-  // Oil spills
-  for (const o of g.oil) if (o.cleaner === undefined) o.t -= dt;
-  g.oil = g.oil.filter((o) => o.t > 0);
+  // Oil spills persist until cleaned via stepCleaning.
   g.nextOilIn -= dt;
   if (g.nextOilIn <= 0) {
     g.nextOilIn = g.level.logistics?.oilInterval ?? T.OIL_INTERVAL;
@@ -954,7 +1002,7 @@ export function stepOil(g: Game, dt: number) {
       );
       const pick = floors[Math.floor(g.rng() * floors.length)];
       if (pick) {
-        g.oil.push({ x: pick.x, z: pick.z, t: T.OIL_DURATION });
+        g.oil.push({ x: pick.x, z: pick.z, t: 1 });
         emit(g, { type: "oil" });
       }
     }
@@ -1025,6 +1073,7 @@ export function step(g: Game, dt: number, inputs: PlayerInput[]) {
     stepOil(g, dt);
     stepLogistics(g, dt, inputs);
     stepEvolution(g, dt, inputs);
+    stepPowerPanel(g, dt, inputs);
     updateItemPositions(g);
     if ((g.phase as string) !== "ended" && g.time >= g.level.duration) {
       g.phase = "ended";
@@ -1040,6 +1089,7 @@ export function step(g: Game, dt: number, inputs: PlayerInput[]) {
   stepProjectiles(g, dt);
   stepForklift(g, dt);
   stepEvolution(g, dt, inputs);
+  stepPowerPanel(g, dt, inputs);
   updateItemPositions(g);
   if (g.time >= g.level.duration) {
     g.phase = "ended";

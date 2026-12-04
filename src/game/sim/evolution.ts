@@ -1,5 +1,5 @@
 import { emptyEquipment, EPI_SPEED, requiredEpi, type Equipment, type Modules } from "../epi";
-import { damageLight, nearestZone, restoreLight, type LightZone } from "../lighting";
+import { damageLight, nearestZone, type LightZone } from "../lighting";
 import { contractTarget, finalGrade, getMissions } from "../missions";
 import { deliver, type Game } from "./game";
 import { configureFleet } from "./warehouse";
@@ -41,6 +41,7 @@ export interface Evolution {
   shipped: number;
   lightsOff: number;
   blackout: number;
+  panelRepair: number;
   workers: WorkerState[];
   zones: LightZone[];
   docks: DockCycle[];
@@ -136,6 +137,7 @@ export function createEvolution(g: Game): Evolution {
     shipped: 0,
     lightsOff: 0,
     blackout: 0,
+    panelRepair: 0,
     workers: g.players.map((p) => ({
       name: ["Lumi", "Beni", "Lumi 2", "Beni 2"][p.id] ?? `Jogador ${p.id + 1}`,
       equipment: emptyEquipment(),
@@ -202,7 +204,6 @@ export function infraction(
   }
   if (e.infractions >= 4 && e.infractions % 4 === 0)
     e.blackout = Math.max(2, 6 - e.modules.bateria);
-  g.events.push({ type: "outage", on: true });
   notice(g, `${w.name}: ${reason}`, x, z);
 }
 export function protectStation(g: Game, player: number, tile: Tile) {
@@ -278,41 +279,16 @@ export function awardDelivery(g: Game, item: Item) {
   const dock = e.docks.find((d) => d.cargo.some((c) => c.item.id === item.id));
   const t = dock ? g.tiles[dock.tile] : undefined;
   notice(g, `${w?.name ?? "Equipe"} +${coins} coins`, t?.x ?? g.w - 1, t?.z ?? 3, true);
-  // A clean shipment gradually restores one affected zone.
-  if (!w || w.slowUntil <= g.time) {
-    const zone = e.zones.find((z) => z.strikes > 0);
-    if (zone) restoreLight(zone);
-  }
 }
-export function stepEvolution(g: Game, dt: number, inputs: PlayerInput[]) {
+export function stepEvolution(g: Game, dt: number, _inputs: PlayerInput[]) {
   const e = g.extra;
-  e.blackout = Math.max(0, e.blackout - dt);
   e.pressShake = Math.max(0, e.pressShake - dt);
   for (const n of e.notices) n.t -= dt;
   e.notices = e.notices.filter((n) => n.t > 0);
-  e.zones.forEach((zone) => {
-    const operator = g.players.find(
-      (p) =>
-        Math.hypot(p.pos.x - zone.x, p.pos.z - (zone.z + 0.65)) < 0.8 &&
-        inputs[p.id]?.interact &&
-        !p.held,
-    );
-    // Every luminaire has its own small electrical panel.
-    if (zone.strikes > 0 && operator) {
-      zone.repair += dt;
-      if (zone.repair >= 2) {
-        restoreLight(zone, true);
-        notice(g, `${e.workers[operator.id]?.name}: luz restaurada`, zone.x, zone.z, true);
-      }
-    } else if (
-      !g.players.some((p) => g.tiles[p.target]?.kind === "panel" && inputs[p.id]?.interact)
-    )
-      zone.repair = 0;
-  });
   for (const p of g.players) {
     const w = e.workers[p.id];
     if (!w) continue;
-    const input = inputs[p.id];
+    const input = _inputs[p.id];
     const t = g.tiles[p.target];
     if (p.cleaning) continue;
     if (g.level.mode && g.level.mode !== "production")
@@ -325,17 +301,6 @@ export function stepEvolution(g: Game, dt: number, inputs: PlayerInput[]) {
     if (input?.interactPressed && t?.kind === "cabinet") {
       w.equipment = { ...e.purchased };
       notice(g, `${w.name}: EPIs equipados`, t.x, t.z, true);
-    }
-    if (input?.interactPressed && t?.kind === "panel") {
-      const zone = e.zones.find((z) => z.strikes > 0);
-      if (zone) notice(g, `Quadro: ${zone.name} — mantenha operar`, t.x, t.z);
-    }
-    if (input?.interact && t?.kind === "panel") {
-      const zone = e.zones.find((z) => z.strikes > 0);
-      if (zone) {
-        zone.repair += dt;
-        if (zone.repair >= 2) restoreLight(zone, true);
-      }
     }
   }
   for (const d of e.docks) {

@@ -111,6 +111,7 @@ export interface WireEvolutionDelta {
   sh?: number;
   lo?: number;
   bo?: number;
+  pr?: number;
   ps?: number;
   /** [idx, delivered, infractions, eqL, eqM, eqB, slowUntil] */
   wk?: [number, number, number, number, number, number, number][];
@@ -173,7 +174,6 @@ export interface SlowSnapshotMsg {
   sc?: number;
   cb?: number;
   st?: GameStats;
-  out?: boolean;
   dr?: [boolean, number];
   /** player held item ids indexed by player id when changed */
   hd?: number[];

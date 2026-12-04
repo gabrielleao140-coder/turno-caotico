@@ -296,3 +296,4 @@ export const interactionKey = (player: number) =>
   player === 0 ? "E" : player === 1 ? "ENTER" : "X";
 export const truckKey = (player: number) =>
   player === 0 ? "F" : player === 1 ? "CTRL DIREITO" : "Y";
+export const pickKey = (player: number) => (player === 0 ? "Espaço" : player === 1 ? "K" : "A");

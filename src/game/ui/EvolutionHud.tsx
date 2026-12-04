@@ -6,8 +6,9 @@ import { EPI_LEVELS } from "../epi";
 
 export function EvolutionHud() {
   const e = useUI((s) => s.hud.evolution);
+  const splitActive = useUI((s) => Boolean(s.hud.logistics?.splitActive));
   const [open, setOpen] = useState(false);
-  if (!e) return null;
+  if (!e || splitActive) return null;
   const [contract, ...rest] = e.missions;
   return (
     <>

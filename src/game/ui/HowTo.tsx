@@ -28,7 +28,7 @@ const LINE: [string, string][] = [
   ],
   [
     "Quadro elétrico",
-    "Segure operar por 2 segundos junto ao quadro da luminária para recuperar a zona.",
+    "Segure operar por 2 segundos no quadro elétrico (R) para restaurar todas as luminárias e encerrar o apagão geral.",
   ],
 ];
 
@@ -37,13 +37,9 @@ const HAZARDS: [string, string][] = [
   ["Empilhadeira", "Vai e volta na faixa amarela. Atropelou: você cai e larga o que carrega."],
   [
     "Óleo no chão",
-    "Perto da poça, E (Beni: ENTER) limpa em 1,5 s com esfregão e rende +5 coins. Mover ou sofrer uma interrupção cancela a limpeza.",
+    "A poça permanece no chão até ser limpa. Perto dela, E (Beni: ENTER) limpa em 1,5 s e rende +5 coins. Mover ou sofrer interrupção cancela a limpeza.",
   ],
   ["Porta automática", "Único corredor: abre e fecha sozinha, nunca em cima de alguém."],
-  [
-    "Queda de energia",
-    "Visibilidade reduzida e trabalho um pouco mais lento. Operar nunca fica bloqueado.",
-  ],
   ["Pedido VIP", "Prazo curtíssimo e vale mais. Entregue primeiro."],
 ];
 

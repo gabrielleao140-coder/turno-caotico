@@ -26,6 +26,28 @@ export interface Toast {
   tone: ToastTone;
 }
 
+export interface SplitPlayerHud {
+  id: number;
+  firstPerson: boolean;
+  forkHeight: number | null;
+  vehicleSpeed: number | null;
+  inForklift: boolean;
+  inTruck: boolean;
+  forkliftCabin: boolean;
+  carriedProduct: ProductKind | null;
+  carriedDest: LabelColor | null;
+  jackProduct: ProductKind | null;
+  aligned: boolean;
+  guide: { x: number; z: number; color: "azul" | "laranja"; distance: number } | null;
+}
+
+export interface WarehouseMinimap {
+  players: { id: number; x: number; z: number }[];
+  forklift: { x: number; z: number; driver: number };
+  truck: { x: number; z: number; driver: number };
+  cargo: { x: number; z: number; product: ProductKind; held: boolean }[];
+}
+
 export interface Hud {
   evolution?: ReturnType<typeof evolutionSummary>;
   docks?: { name: string; phase: string; left: number; active: boolean }[];
@@ -48,6 +70,9 @@ export interface Hud {
         jackProduct: ProductKind | null;
         aligned: boolean;
         guide: { x: number; z: number; color: "azul" | "laranja"; distance: number } | null;
+        splitActive: boolean;
+        playerHuds: SplitPlayerHud[];
+        minimap: WarehouseMinimap | null;
       }
     | undefined;
   timeLeft: number;
@@ -56,7 +81,6 @@ export interface Hud {
   phase: "countdown" | "playing" | "ended";
   countdown: number;
   orders: Order[];
-  outage: boolean;
   doorOpen: boolean;
   /** Teaching lines from sim/hints: at most one team warning + one step per player. */
   hints: Hint[];
@@ -125,8 +149,11 @@ interface UIState {
   setMuted: (m: boolean) => void;
   openTutorial: () => void;
   closeTutorial: () => void;
+  splitScreen: boolean;
+  setSplitScreen: (split: boolean) => void;
   forkliftCabin: boolean;
-  toggleForkliftCabin: () => void;
+  forkliftCabins: [boolean, boolean, boolean, boolean];
+  toggleForkliftCabin: (player?: number) => void;
   pushToast: (text: string, tone: ToastTone) => void;
 }
 
@@ -139,7 +166,6 @@ export const EMPTY_HUD: Hud = {
   phase: "countdown",
   countdown: 3,
   orders: [],
-  outage: false,
   doorOpen: true,
   hints: [],
 };
@@ -325,8 +351,21 @@ export const useUI = create<UIState>((set) => ({
   setMuted: (muted) => set({ muted }),
   openTutorial: () => set({ tutorial: true }),
   closeTutorial: () => set({ tutorial: false }),
+  splitScreen: true,
+  setSplitScreen: (splitScreen) => set({ splitScreen }),
   forkliftCabin: true,
-  toggleForkliftCabin: () => set((s) => ({ forkliftCabin: !s.forkliftCabin })),
+  forkliftCabins: [true, true, true, true],
+  toggleForkliftCabin: (player) =>
+    set((s) => {
+      const idx = player ?? (s.onlineRole !== null ? s.viewPlayer : 0);
+      const next: [boolean, boolean, boolean, boolean] = [...s.forkliftCabins];
+      const val = !(next[idx] ?? true);
+      next[idx] = val;
+      return {
+        forkliftCabins: next,
+        forkliftCabin: idx === (s.onlineRole !== null ? s.viewPlayer : 0) ? val : s.forkliftCabin,
+      };
+    }),
   pushToast: (text, tone) => {
     const id = toastId++;
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, tone }] }));

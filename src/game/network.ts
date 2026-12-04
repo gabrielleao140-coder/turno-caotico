@@ -116,7 +116,6 @@ interface HostSlowCache {
   score: number;
   combo: number;
   statsSig: string;
-  outage: boolean | undefined;
   doorSig: string;
   heldSig: string;
   tileSigs: string[];
@@ -130,6 +129,7 @@ interface HostSlowCache {
   shipped: number;
   lightsOff: number;
   blackoutQ: number;
+  panelRepairQ: number;
   pressShakeQ: number;
   workerSigs: string[];
   zoneSigs: string[];
@@ -629,7 +629,6 @@ function initSlowCache(game: Game): HostSlowCache {
     score: -1,
     combo: -1,
     statsSig: "",
-    outage: undefined,
     doorSig: "",
     heldSig: "",
     tileSigs: game.tiles.map(() => "0:0:0:0:0:0"),
@@ -643,6 +642,7 @@ function initSlowCache(game: Game): HostSlowCache {
     shipped: -1,
     lightsOff: -1,
     blackoutQ: -1,
+    panelRepairQ: -1,
     pressShakeQ: -1,
     workerSigs: game.extra.workers.map(() => ""),
     zoneSigs: game.extra.zones.map(() => "0:0:0"),
@@ -691,11 +691,6 @@ function buildSlowSnapshot(game: Game): SlowSnapshotMsg | null {
   if (statsSig !== c.statsSig) {
     c.statsSig = statsSig;
     msg.st = { ...game.stats, deliveredByProduct: { ...dbp } };
-    dirty = true;
-  }
-  if (game.outage !== c.outage) {
-    c.outage = game.outage;
-    msg.out = game.outage;
     dirty = true;
   }
   const doorSig = `${game.door.open ? 1 : 0}:${Math.round(game.door.t * 4)}`;
@@ -848,6 +843,12 @@ function buildSlowSnapshot(game: Game): SlowSnapshotMsg | null {
   if (boQ !== c.blackoutQ) {
     c.blackoutQ = boQ;
     ex.bo = r2(e.blackout);
+    exDirty = true;
+  }
+  const prQ = Math.round(e.panelRepair * 10);
+  if (prQ !== c.panelRepairQ) {
+    c.panelRepairQ = prQ;
+    ex.pr = r2(e.panelRepair);
     exDirty = true;
   }
   const psQ = Math.round(e.pressShake * 10);
@@ -1197,7 +1198,6 @@ function applySlowSnapshot(game: Game, msg: SlowSnapshotMsg) {
         ...(msg.st.deliveredByProduct ?? { lanterna: 0, radio: 0, controle: 0 }),
       },
     };
-  if (msg.out !== undefined) game.outage = msg.out;
   if (msg.dr) {
     game.door.open = msg.dr[0];
     game.door.t = msg.dr[1];
@@ -1264,6 +1264,7 @@ function applySlowSnapshot(game: Game, msg: SlowSnapshotMsg) {
     if (ex.sh !== undefined) e.shipped = ex.sh;
     if (ex.lo !== undefined) e.lightsOff = ex.lo;
     if (ex.bo !== undefined) e.blackout = ex.bo;
+    if (ex.pr !== undefined) e.panelRepair = ex.pr;
     if (ex.ps !== undefined) e.pressShake = ex.ps;
     if (ex.wk) {
       for (const [idx, delivered, infractions, luvas, mascara, botas, slowUntil] of ex.wk) {

@@ -4,7 +4,7 @@ import { EvolutionScene } from "./EvolutionScene";
 import { LogisticsScene } from "./LogisticsScene";
 import { Environment, Lightformer, PerformanceMonitor, Sparkles } from "@react-three/drei";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { playEvents } from "../audio";
 import { clearPressed, readInputs } from "../input";
@@ -12,11 +12,12 @@ import { guideDestination } from "../sim/warehouse";
 import { targetAlignmentInfo } from "../sim/logistics";
 import { tileAt } from "../sim/game";
 import { comboMultiplier } from "../sim/scoring";
-import { nextHints } from "../sim/hints";
+import { EVENT_COLORS, eventTargets, nextHints, type EventTarget } from "../sim/hints";
 import { PRODUCT_LABEL } from "../sim/items";
 import { type Game, drainEvents, starsOf, step, timeLeft } from "../sim/game";
 import type { GameEvent } from "../sim/types";
-import { useUI } from "../store";
+import { useUI, type SplitPlayerHud, type WarehouseMinimap } from "../store";
+import { computeSplitLayout, isSplitScreenActive } from "./splitLayout";
 import {
   CABIN_BASE_PITCH,
   CABIN_FOV,
@@ -28,6 +29,8 @@ import {
   smoothAngle,
   stepCabinLook,
 } from "./cameraMath";
+import { projectEdgeIndicator } from "./edgeProjection";
+import { EventArrowView } from "./EventArrowView";
 import { ForkliftView } from "./ForkliftView";
 import { Fx } from "./Fx";
 import { ItemsView, itemKeysOf } from "./ItemsView";
@@ -35,7 +38,7 @@ import { LevelStatic, StationModels } from "./Level";
 import { PerfProbe } from "./PerfOverlay";
 import { PlayersView } from "./PlayersView";
 import { PostFx } from "./PostFx";
-import { isPerfEnabled, runtime } from "./runtime";
+import { clearEdgeArrows, isPerfEnabled, runtime } from "./runtime";
 
 const PITCH = (58 * Math.PI) / 180;
 /** Camera feel: slow handheld drift + a short dolly-in when the shift opens. */
@@ -44,15 +47,251 @@ const SWAY_Y = 0.03;
 const INTRO_PULLBACK = 0.12;
 const INTRO_SECONDS = 2.2;
 
+interface PlayerCamState {
+  base: THREE.Vector3;
+  target: THREE.Vector3;
+  cabinLook: ReturnType<typeof createCabinLook>;
+  cabinHeading: number | null;
+  tiltSmooth: number;
+  wasCabin: boolean;
+  init: boolean;
+}
+
+function makePlayerCamState(): PlayerCamState {
+  return {
+    base: new THREE.Vector3(),
+    target: new THREE.Vector3(),
+    cabinLook: createCabinLook(),
+    cabinHeading: null,
+    tiltSmooth: 0,
+    wasCabin: false,
+    init: false,
+  };
+}
+
+function updateEdgeArrowSlot(slotIdx: number, target: EventTarget | null, cam: THREE.Camera) {
+  const slot = runtime.edgeArrows[slotIdx];
+  if (!slot) return;
+  if (!target) {
+    slot.active = false;
+    slot.offScreen = false;
+    return;
+  }
+  const proj = projectEdgeIndicator({ x: target.x, y: 1.5, z: target.z }, cam);
+  slot.active = true;
+  slot.offScreen = proj.offScreen;
+  slot.kind = target.kind;
+  slot.label = target.label;
+  slot.color = EVENT_COLORS[target.kind];
+  slot.leftPct = proj.leftPct;
+  slot.topPct = proj.topPct;
+  slot.angleDeg = proj.angleDeg;
+}
+
+function updateWarehouseCamera(
+  cam: THREE.PerspectiveCamera,
+  st: PlayerCamState,
+  game: Game,
+  playerIdx: number,
+  lookX: number,
+  lookY: number,
+  forkliftCabinPref: boolean,
+  guestLook: { yaw: number; pitch: number } | null,
+  dt: number,
+  perPlayerMode: boolean,
+  projDirty = false,
+) {
+  const s = game.logistics;
+  const focusPlayer = game.players[playerIdx] ?? game.players[0];
+  const focusWorker = focusPlayer ? s.workers[focusPlayer.id] : undefined;
+  const vehicle = perPlayerMode
+    ? focusWorker?.vehicle === "caminhao"
+      ? s.truck
+      : focusWorker?.vehicle === "empilhadeira"
+        ? s.forklift
+        : null
+    : s.truck.driver >= 0
+      ? s.truck
+      : s.forklift.driver >= 0
+        ? s.forklift
+        : null;
+  const inCabin = vehicle === s.forklift && forkliftCabinPref;
+  if (inCabin && vehicle) {
+    if (!st.wasCabin) {
+      st.cabinHeading = vehicle.heading;
+      st.cabinLook = createCabinLook();
+      st.tiltSmooth = 0;
+      st.wasCabin = true;
+    }
+    st.cabinHeading = game.extra.reduced
+      ? vehicle.heading
+      : smoothAngle(st.cabinHeading ?? vehicle.heading, vehicle.heading, 11, dt);
+    st.cabinLook = stepCabinLook(st.cabinLook, lookX, lookY, dt);
+    const targetTilt = forkliftTiltPitch(vehicle.forkHeight, game.extra.reduced);
+    st.tiltSmooth = game.extra.reduced
+      ? 0
+      : st.tiltSmooth + (targetTilt - st.tiltSmooth) * (1 - Math.exp(-8 * dt));
+
+    const rawEye = forkliftCabinEye(vehicle.x, vehicle.z, st.cabinHeading);
+    const safeEye = clampCabinEye(vehicle.x, vehicle.z, rawEye.x, rawEye.z, (tx, tz) => {
+      const t = tileAt(game, tx, tz);
+      return !t || t.kind === "wall" || t.kind === "counter";
+    });
+    cam.position.set(safeEye.x, rawEye.y, safeEye.z);
+    st.init = true;
+
+    const viewYaw = st.cabinHeading + st.cabinLook.yaw;
+    const viewPitch = Math.max(
+      -1.1,
+      Math.min(1.1, CABIN_BASE_PITCH + st.cabinLook.pitch + st.tiltSmooth),
+    );
+    st.target.set(
+      safeEye.x + Math.sin(viewYaw) * Math.cos(viewPitch) * 5,
+      rawEye.y + Math.sin(viewPitch) * 5,
+      safeEye.z + Math.cos(viewYaw) * Math.cos(viewPitch) * 5,
+    );
+    cam.lookAt(st.target);
+    if (projDirty || cam.fov !== CABIN_FOV || cam.near !== 0.05 || cam.far !== 400) {
+      cam.fov = CABIN_FOV;
+      cam.near = 0.05;
+      cam.far = 400;
+      cam.updateProjectionMatrix();
+    }
+    return;
+  }
+
+  st.wasCabin = false;
+  st.cabinHeading = null;
+  st.tiltSmooth = 0;
+  const focus = perPlayerMode
+    ? focusPlayer
+    : vehicle
+      ? game.players[vehicle.driver]
+      : game.players[0];
+  const w = focus ? s.workers[focus.id] : undefined;
+  const yaw = vehicle ? vehicle.heading : (guestLook?.yaw ?? w?.yaw ?? 0);
+  const pitch = vehicle ? 0 : (guestLook?.pitch ?? w?.pitch ?? 0);
+  const px = vehicle ? vehicle.x : (focus?.pos.x ?? 0);
+  const pz = vehicle ? vehicle.z : (focus?.pos.z ?? 0);
+  const fx = Math.sin(yaw);
+  const fz = vehicle ? Math.cos(yaw) : -Math.cos(yaw);
+  let distance = vehicle ? (vehicle === s.truck ? 4.2 : 3) : focus?.cleaning ? 2 : 0;
+  if (distance > 0) {
+    for (let d = 0.35; d < distance; d += 0.15) {
+      const t = tileAt(game, Math.round(px - fx * d), Math.round(pz - fz * d));
+      if (!t || t.kind === "wall" || t.kind === "counter") {
+        distance = Math.max(0.3, d - 0.2);
+        break;
+      }
+    }
+  }
+  st.base.set(
+    px - fx * distance,
+    vehicle ? 2.65 : focus?.cleaning ? 2.2 : 1.42,
+    pz - fz * distance,
+  );
+  if (!st.init) {
+    cam.position.copy(st.base);
+    st.init = true;
+  } else {
+    cam.position.lerp(st.base, 1 - Math.exp(-12 * dt));
+  }
+  st.target.set(
+    px + fx * Math.cos(pitch) * 5,
+    (vehicle ? 1.1 : 1.42) + Math.sin(pitch) * 5,
+    pz + fz * Math.cos(pitch) * 5,
+  );
+  cam.lookAt(st.target);
+  if (projDirty || cam.fov !== WAREHOUSE_FOV || cam.near !== 0.08 || cam.far !== 400) {
+    cam.fov = WAREHOUSE_FOV;
+    cam.near = 0.08;
+    cam.far = 400;
+    cam.updateProjectionMatrix();
+  }
+}
+
+function SplitCameraRig({ game }: { game: Game }) {
+  const { gl, scene, size } = useThree();
+  const cameras = useMemo(
+    () => Array.from({ length: 4 }, () => new THREE.PerspectiveCamera(WAREHOUSE_FOV, 1, 0.08, 400)),
+    [],
+  );
+  const states = useMemo(() => Array.from({ length: 4 }, makePlayerCamState), []);
+
+  useEffect(() => {
+    return () => {
+      clearEdgeArrows();
+      gl.setScissorTest(false);
+      gl.setViewport(0, 0, size.width, size.height);
+      gl.shadowMap.autoUpdate = true;
+    };
+  }, [gl, size.width, size.height]);
+
+  useFrame((state, delta) => {
+    const dt = Math.min(delta, 0.05);
+    const layout = computeSplitLayout(game.players.length, size.width, size.height);
+    const ui = useUI.getState();
+    const elapsed = state.clock.elapsedTime;
+    const prevAutoShadow = gl.shadowMap.autoUpdate;
+    gl.shadowMap.autoUpdate = false;
+    gl.shadowMap.needsUpdate = true;
+    gl.setScissorTest(false);
+    gl.clear();
+    gl.setScissorTest(true);
+
+    for (const vp of layout.viewports) {
+      const cam = cameras[vp.player];
+      const st = states[vp.player];
+      if (!cam || !st) continue;
+      let projDirty = false;
+      if (Math.abs(cam.aspect - vp.aspect) > 0.0001) {
+        cam.aspect = vp.aspect;
+        projDirty = true;
+      }
+      const look = runtime.playerLooks[vp.player] ?? { x: 0, y: 0 };
+      const cabinPref = ui.forkliftCabins[vp.player] ?? true;
+      updateWarehouseCamera(
+        cam,
+        st,
+        game,
+        vp.player,
+        look.x,
+        look.y,
+        cabinPref,
+        null,
+        dt,
+        true,
+        projDirty,
+      );
+      cam.updateMatrixWorld();
+      updateEdgeArrowSlot(vp.player, eventTargets(game, vp.player), cam);
+      for (const hook of runtime.viewportHooks) hook(vp.player, elapsed);
+      gl.setViewport(vp.x, vp.glY, vp.w, vp.h);
+      gl.setScissor(vp.x, vp.glY, vp.w, vp.h);
+      gl.render(scene, cam);
+    }
+
+    for (let i = layout.viewports.length; i < 4; i++) {
+      const slot = runtime.edgeArrows[i];
+      if (slot) {
+        slot.active = false;
+        slot.offScreen = false;
+      }
+    }
+
+    gl.setScissorTest(false);
+    gl.shadowMap.autoUpdate = prevAutoShadow;
+  }, 1);
+
+  return null;
+}
+
 function CameraRig({ game }: { game: Game }) {
   const { camera, size } = useThree();
   const base = useRef(new THREE.Vector3());
   const target = useRef(new THREE.Vector3());
   const t0 = useRef<number | null>(null);
-  const cabinLook = useRef(createCabinLook());
-  const cabinHeading = useRef<number | null>(null);
-  const tiltSmooth = useRef(0);
-  const wasCabin = useRef(false);
+  const warehouseCam = useRef(makePlayerCamState());
   useLayoutEffect(() => {
     const cam = camera as THREE.PerspectiveCamera;
     const cx = (game.w + 3) / 2;
@@ -77,106 +316,35 @@ function CameraRig({ game }: { game: Game }) {
     const dt = Math.min(delta, 0.05);
     if (game.level.mode === "warehouse") {
       const ui = useUI.getState();
-      const s = game.logistics;
       const online = ui.onlineRole !== null;
-      const focusPlayer = online ? (game.players[ui.viewPlayer] ?? game.players[0]) : undefined;
-      const focusWorker = focusPlayer ? s.workers[focusPlayer.id] : undefined;
-      const vehicle = online
-        ? focusWorker?.vehicle === "caminhao"
-          ? s.truck
-          : focusWorker?.vehicle === "empilhadeira"
-            ? s.forklift
-            : null
-        : s.truck.driver >= 0
-          ? s.truck
-          : s.forklift.driver >= 0
-            ? s.forklift
-            : null;
-      const inCabin = vehicle === s.forklift && ui.forkliftCabin;
-      if (inCabin && vehicle) {
-        if (!wasCabin.current) {
-          cabinHeading.current = vehicle.heading;
-          cabinLook.current = createCabinLook();
-          tiltSmooth.current = 0;
-          wasCabin.current = true;
-        }
-        cabinHeading.current = game.extra.reduced
-          ? vehicle.heading
-          : smoothAngle(cabinHeading.current ?? vehicle.heading, vehicle.heading, 11, dt);
-        cabinLook.current = stepCabinLook(cabinLook.current, runtime.lookX, runtime.lookY, dt);
-        const targetTilt = forkliftTiltPitch(vehicle.forkHeight, game.extra.reduced);
-        tiltSmooth.current = game.extra.reduced
-          ? 0
-          : tiltSmooth.current + (targetTilt - tiltSmooth.current) * (1 - Math.exp(-8 * dt));
-
-        const rawEye = forkliftCabinEye(vehicle.x, vehicle.z, cabinHeading.current);
-        const safeEye = clampCabinEye(vehicle.x, vehicle.z, rawEye.x, rawEye.z, (tx, tz) => {
-          const t = tileAt(game, tx, tz);
-          return !t || t.kind === "wall" || t.kind === "counter";
-        });
-        cam.position.set(safeEye.x, rawEye.y, safeEye.z);
-
-        const viewYaw = cabinHeading.current + cabinLook.current.yaw;
-        const viewPitch = Math.max(
-          -1.1,
-          Math.min(1.1, CABIN_BASE_PITCH + cabinLook.current.pitch + tiltSmooth.current),
-        );
-        target.current.set(
-          safeEye.x + Math.sin(viewYaw) * Math.cos(viewPitch) * 5,
-          rawEye.y + Math.sin(viewPitch) * 5,
-          safeEye.z + Math.cos(viewYaw) * Math.cos(viewPitch) * 5,
-        );
-        cam.lookAt(target.current);
-        if (cam.fov !== CABIN_FOV || cam.near !== 0.05 || cam.far !== 400) {
-          cam.fov = CABIN_FOV;
-          cam.near = 0.05;
-          cam.far = 400;
-          cam.updateProjectionMatrix();
-        }
-        return;
-      }
-
-      wasCabin.current = false;
-      cabinHeading.current = null;
-      tiltSmooth.current = 0;
-      const focus = online ? focusPlayer : vehicle ? game.players[vehicle.driver] : game.players[0];
-      const w = focus ? s.workers[focus.id] : undefined;
+      const focusIdx = online ? ui.viewPlayer : 0;
+      const focusWorker = game.logistics.workers[focusIdx];
       const guestLook =
-        ui.onlineRole === "guest" && focus?.id === 1 && !vehicle ? getGuestLook() : null;
-      const yaw = vehicle ? vehicle.heading : (guestLook?.yaw ?? w?.yaw ?? 0);
-      const pitch = vehicle ? 0 : (guestLook?.pitch ?? w?.pitch ?? 0);
-      const px = vehicle ? vehicle.x : (focus?.pos.x ?? 0);
-      const pz = vehicle ? vehicle.z : (focus?.pos.z ?? 0);
-      const fx = Math.sin(yaw);
-      const fz = vehicle ? Math.cos(yaw) : -Math.cos(yaw);
-      let distance = vehicle ? (vehicle === s.truck ? 4.2 : 3) : focus?.cleaning ? 2 : 0;
-      if (distance > 0) {
-        for (let d = 0.35; d < distance; d += 0.15) {
-          const t = tileAt(game, Math.round(px - fx * d), Math.round(pz - fz * d));
-          if (!t || t.kind === "wall" || t.kind === "counter") {
-            distance = Math.max(0.3, d - 0.2);
-            break;
-          }
-        }
-      }
-      base.current.set(
-        px - fx * distance,
-        vehicle ? 2.65 : focus?.cleaning ? 2.2 : 1.42,
-        pz - fz * distance,
+        ui.onlineRole === "guest" && focusIdx === 1 && !focusWorker?.vehicle
+          ? getGuestLook()
+          : null;
+      updateWarehouseCamera(
+        cam,
+        warehouseCam.current,
+        game,
+        focusIdx,
+        runtime.lookX,
+        runtime.lookY,
+        ui.forkliftCabin,
+        guestLook,
+        dt,
+        online,
       );
-      cam.position.lerp(base.current, 1 - Math.exp(-12 * dt));
-      target.current.set(
-        px + fx * Math.cos(pitch) * 5,
-        (vehicle ? 1.1 : 1.42) + Math.sin(pitch) * 5,
-        pz + fz * Math.cos(pitch) * 5,
-      );
-      cam.lookAt(target.current);
-      if (cam.fov !== WAREHOUSE_FOV || cam.near !== 0.08 || cam.far !== 400) {
-        cam.fov = WAREHOUSE_FOV;
-        cam.near = 0.08;
-        cam.far = 400;
-        cam.updateProjectionMatrix();
-      }
+      cam.updateMatrixWorld();
+      const viewFocus = online
+        ? ui.viewPlayer
+        : game.logistics.truck.driver >= 0
+          ? game.logistics.truck.driver
+          : game.logistics.forklift.driver >= 0
+            ? game.logistics.forklift.driver
+            : 0;
+      updateEdgeArrowSlot(0, eventTargets(game, viewFocus), cam);
+      for (let i = 1; i < 4; i++) updateEdgeArrowSlot(i, null, cam);
       return;
     }
     if (cam.fov !== 34 || cam.far !== 350) {
@@ -202,6 +370,24 @@ function CameraRig({ game }: { game: Game }) {
       tg.z + (b.z - tg.z) * pull,
     );
     camera.lookAt(tg);
+    cam.updateMatrixWorld();
+    const ui = useUI.getState();
+    if (ui.onlineRole !== null) {
+      updateEdgeArrowSlot(0, eventTargets(game, ui.viewPlayer), cam);
+      for (let i = 1; i < 4; i++) updateEdgeArrowSlot(i, null, cam);
+    } else {
+      const unique: EventTarget[] = [];
+      const seen = new Set<string>();
+      for (const p of game.players) {
+        const et = eventTargets(game, p.id);
+        if (!et) continue;
+        const sig = `${et.kind}:${Math.round(et.x * 10)}:${Math.round(et.z * 10)}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        unique.push(et);
+      }
+      for (let i = 0; i < 4; i++) updateEdgeArrowSlot(i, unique[i] ?? null, cam);
+    }
   });
   return null;
 }
@@ -251,12 +437,6 @@ function toast(
     case "oil":
       push("Vazamento de óleo! Piso escorregadio", "warn");
       break;
-    case "outage":
-      push(
-        e.on ? "Queda de energia no recebimento!" : "Energia restabelecida",
-        e.on ? "warn" : "info",
-      );
-      break;
     case "order":
       if (e.vip) push("Pedido VIP! Prazo curtíssimo", "vip");
       break;
@@ -300,17 +480,40 @@ function Stepper({ game }: { game: Game }) {
     const inputs = readInputs(game.players.length);
     runtime.lookX = inputs[0]?.lookX ?? 0;
     runtime.lookY = inputs[0]?.lookY ?? 0;
+    for (let i = 0; i < inputs.length; i++) {
+      const slot = runtime.playerLooks[i];
+      const inp = inputs[i];
+      if (slot && inp) {
+        slot.x = inp.lookX ?? 0;
+        slot.y = inp.lookY ?? 0;
+      }
+    }
     const onlineRole = ui.onlineRole;
-    const localToggle =
-      onlineRole !== null
-        ? Boolean(inputs[0]?.cameraToggle)
-        : inputs.some((inp) => inp.cameraToggle);
-    const viewingForklift =
-      game.level.mode === "warehouse" &&
-      (onlineRole !== null
-        ? game.logistics.workers[ui.viewPlayer]?.vehicle === "empilhadeira"
-        : game.logistics.truck.driver < 0 && game.logistics.forklift.driver >= 0);
-    if (viewingForklift && localToggle) ui.toggleForkliftCabin();
+    const splitActive = isSplitScreenActive(
+      game.level.mode,
+      game.players.length,
+      onlineRole,
+      ui.splitScreen,
+    );
+    runtime.splitActive = splitActive;
+    if (splitActive) {
+      for (let i = 0; i < game.players.length; i++) {
+        if (game.logistics.workers[i]?.vehicle === "empilhadeira" && inputs[i]?.cameraToggle) {
+          ui.toggleForkliftCabin(i);
+        }
+      }
+    } else {
+      const localToggle =
+        onlineRole !== null
+          ? Boolean(inputs[0]?.cameraToggle)
+          : inputs.some((inp) => inp.cameraToggle);
+      const viewingForklift =
+        game.level.mode === "warehouse" &&
+        (onlineRole !== null
+          ? game.logistics.workers[ui.viewPlayer]?.vehicle === "empilhadeira"
+          : game.logistics.truck.driver < 0 && game.logistics.forklift.driver >= 0);
+      if (viewingForklift && localToggle) ui.toggleForkliftCabin();
+    }
     if (!networkFrame(game, inputs, dt)) step(game, dt, inputs);
     broadcastGame(game);
     const events = drainEvents(game);
@@ -342,6 +545,7 @@ function Stepper({ game }: { game: Game }) {
       }));
       const docks = sameDocks(prev.docks, nextDocks) ? prev.docks : nextDocks;
       const online = ui.onlineRole !== null;
+      const latestCabins = useUI.getState().forkliftCabins;
       const jackOwner = game.logistics.jacks.find((j) => j.owner >= 0)?.owner;
       const focusId = online
         ? ui.viewPlayer
@@ -350,18 +554,63 @@ function Stepper({ game }: { game: Game }) {
           : game.logistics.forklift.driver >= 0
             ? game.logistics.forklift.driver
             : (jackOwner ?? 0);
-      const focusWorker = game.logistics.workers[focusId];
-      const jackUsed =
-        focusWorker && focusWorker.jack >= 0 ? game.logistics.jacks[focusWorker.jack] : undefined;
-      const carriedId =
-        focusWorker?.vehicle === "empilhadeira"
-          ? game.logistics.forklift.cargo
-          : jackUsed
-            ? jackUsed.cargo
-            : -1;
-      const carriedCargo =
-        carriedId >= 0 ? game.logistics.cargo.find((c) => c.id === carriedId) : undefined;
-      const alignInfo = game.level.mode === "warehouse" ? targetAlignmentInfo(game, focusId) : null;
+      const buildPlayerHud = (pid: number, cabinPref: boolean): SplitPlayerHud => {
+        const w = game.logistics.workers[pid];
+        const j = w && w.jack >= 0 ? game.logistics.jacks[w.jack] : undefined;
+        const cid =
+          w?.vehicle === "empilhadeira" ? game.logistics.forklift.cargo : j ? j.cargo : -1;
+        const cc = cid >= 0 ? game.logistics.cargo.find((c) => c.id === cid) : undefined;
+        const ai = game.level.mode === "warehouse" ? targetAlignmentInfo(game, pid) : null;
+        return {
+          id: pid,
+          firstPerson:
+            game.level.mode === "warehouse" &&
+            (!w?.vehicle || (w.vehicle === "empilhadeira" && cabinPref)),
+          forkHeight: w?.vehicle === "empilhadeira" ? game.logistics.forklift.forkHeight : null,
+          vehicleSpeed:
+            w?.vehicle === "empilhadeira"
+              ? Math.abs(game.logistics.forklift.speed)
+              : w?.vehicle === "caminhao"
+                ? Math.abs(game.logistics.truck.speed)
+                : null,
+          inForklift: w?.vehicle === "empilhadeira",
+          inTruck: w?.vehicle === "caminhao",
+          forkliftCabin: cabinPref,
+          carriedProduct: cc?.product ?? null,
+          carriedDest: cc?.destColor ?? null,
+          jackProduct: j?.product ?? null,
+          aligned: ai?.aligned ?? false,
+          guide: guideDestination(game, pid),
+        };
+      };
+      const focusHud = buildPlayerHud(focusId, useUI.getState().forkliftCabin);
+      const playerHuds: SplitPlayerHud[] = splitActive
+        ? game.players.map((p) => buildPlayerHud(p.id, latestCabins[p.id] ?? true))
+        : [];
+      const minimap: WarehouseMinimap | null =
+        splitActive && game.players.length === 3
+          ? {
+              players: game.players.map((p) => ({ id: p.id, x: p.pos.x, z: p.pos.z })),
+              forklift: {
+                x: game.logistics.forklift.x,
+                z: game.logistics.forklift.z,
+                driver: game.logistics.forklift.driver,
+              },
+              truck: {
+                x: game.logistics.truck.x,
+                z: game.logistics.truck.z,
+                driver: game.logistics.truck.driver,
+              },
+              cargo: game.logistics.cargo
+                .filter((c) => c.status !== "expedido")
+                .map((c) => ({
+                  x: c.x,
+                  z: c.z,
+                  product: c.product,
+                  held: Boolean(c.holder),
+                })),
+            }
+          : null;
       const rawLogistics =
         game.level.mode && game.level.mode !== "production"
           ? {
@@ -371,28 +620,19 @@ function Stepper({ game }: { game: Game }) {
               expedited: game.logistics.expedited,
               distributed: game.logistics.distributed,
               routeProgress: game.logistics.routeProgress,
-              firstPerson:
-                game.level.mode === "warehouse" &&
-                (!focusWorker?.vehicle ||
-                  (focusWorker.vehicle === "empilhadeira" && ui.forkliftCabin)),
+              firstPerson: focusHud.firstPerson,
               blue: game.logistics.delivery.truckCargo.filter(
                 (id) => game.logistics.delivery.orders[id]?.color === "azul",
               ).length,
               orange: game.logistics.delivery.truckCargo.filter(
                 (id) => game.logistics.delivery.orders[id]?.color === "laranja",
               ).length,
-              forkHeight:
-                focusWorker?.vehicle === "empilhadeira" ? game.logistics.forklift.forkHeight : null,
-              vehicleSpeed:
-                focusWorker?.vehicle === "empilhadeira"
-                  ? Math.abs(game.logistics.forklift.speed)
-                  : focusWorker?.vehicle === "caminhao"
-                    ? Math.abs(game.logistics.truck.speed)
-                    : null,
-              carriedProduct: carriedCargo?.product ?? null,
-              carriedDest: carriedCargo?.destColor ?? null,
-              jackProduct: jackUsed?.product ?? null,
-              aligned: alignInfo?.aligned ?? false,
+              forkHeight: focusHud.forkHeight,
+              vehicleSpeed: focusHud.vehicleSpeed,
+              carriedProduct: focusHud.carriedProduct,
+              carriedDest: focusHud.carriedDest,
+              jackProduct: focusHud.jackProduct,
+              aligned: focusHud.aligned,
               guide: guideDestination(
                 game,
                 online
@@ -402,13 +642,16 @@ function Stepper({ game }: { game: Game }) {
                     : 0,
               ),
               pointerLocked: Boolean(document.pointerLockElement),
+              splitActive,
+              playerHuds,
+              minimap,
             }
           : undefined;
       const logistics = sameLogistics(prev.logistics, rawLogistics) ? prev.logistics : rawLogistics;
       const orders = sameOrders(prev.orders, game.orders)
         ? prev.orders
         : game.orders.map((o) => ({ ...o }));
-      const rawHints = nextHints(game, online ? ui.viewPlayer : undefined, online);
+      const rawHints = nextHints(game, online ? ui.viewPlayer : undefined, online || splitActive);
       const hints = sameHints(prev.hints, rawHints) ? prev.hints : rawHints;
 
       if (
@@ -421,7 +664,6 @@ function Stepper({ game }: { game: Game }) {
         game.phase !== prev.phase ||
         nextCountdown !== prev.countdown ||
         orders !== prev.orders ||
-        game.outage !== prev.outage ||
         game.door.open !== prev.doorOpen ||
         hints !== prev.hints
       ) {
@@ -436,7 +678,6 @@ function Stepper({ game }: { game: Game }) {
             phase: game.phase,
             countdown: nextCountdown,
             orders,
-            outage: game.outage,
             doorOpen: game.door.open,
             hints,
           },
@@ -593,6 +834,57 @@ function sameDocks(
   return true;
 }
 
+function sameGuide(
+  a: { x: number; z: number; color: "azul" | "laranja"; distance: number } | null,
+  b: { x: number; z: number; color: "azul" | "laranja"; distance: number } | null,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.x === b.x &&
+    a.z === b.z &&
+    a.color === b.color &&
+    Math.round(a.distance) === Math.round(b.distance)
+  );
+}
+
+function sameMinimap(a: WarehouseMinimap | null, b: WarehouseMinimap | null): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (
+    a.players.length !== b.players.length ||
+    a.cargo.length !== b.cargo.length ||
+    Math.round(a.forklift.x * 2) !== Math.round(b.forklift.x * 2) ||
+    Math.round(a.forklift.z * 2) !== Math.round(b.forklift.z * 2) ||
+    a.forklift.driver !== b.forklift.driver ||
+    Math.round(a.truck.x * 2) !== Math.round(b.truck.x * 2) ||
+    Math.round(a.truck.z * 2) !== Math.round(b.truck.z * 2) ||
+    a.truck.driver !== b.truck.driver
+  )
+    return false;
+  for (let i = 0; i < a.players.length; i++) {
+    const ap = a.players[i]!;
+    const bp = b.players[i]!;
+    if (
+      Math.round(ap.x * 2) !== Math.round(bp.x * 2) ||
+      Math.round(ap.z * 2) !== Math.round(bp.z * 2)
+    )
+      return false;
+  }
+  for (let i = 0; i < a.cargo.length; i++) {
+    const ac = a.cargo[i]!;
+    const bc = b.cargo[i]!;
+    if (
+      ac.held !== bc.held ||
+      ac.product !== bc.product ||
+      Math.round(ac.x) !== Math.round(bc.x) ||
+      Math.round(ac.z) !== Math.round(bc.z)
+    )
+      return false;
+  }
+  return true;
+}
+
 function sameLogistics(
   a: ReturnType<typeof useUI.getState>["hud"]["logistics"],
   b: ReturnType<typeof useUI.getState>["hud"]["logistics"],
@@ -614,20 +906,37 @@ function sameLogistics(
     a.carriedDest !== b.carriedDest ||
     a.jackProduct !== b.jackProduct ||
     a.aligned !== b.aligned ||
+    a.splitActive !== b.splitActive ||
+    a.playerHuds.length !== b.playerHuds.length ||
     (a.forkHeight === null ? null : Math.round(a.forkHeight * 10)) !==
       (b.forkHeight === null ? null : Math.round(b.forkHeight * 10)) ||
     (a.vehicleSpeed === null ? null : Math.round(a.vehicleSpeed * 10)) !==
-      (b.vehicleSpeed === null ? null : Math.round(b.vehicleSpeed * 10))
+      (b.vehicleSpeed === null ? null : Math.round(b.vehicleSpeed * 10)) ||
+    !sameGuide(a.guide, b.guide) ||
+    !sameMinimap(a.minimap, b.minimap)
   )
     return false;
-  if (!a.guide && !b.guide) return true;
-  if (!a.guide || !b.guide) return false;
-  return (
-    a.guide.x === b.guide.x &&
-    a.guide.z === b.guide.z &&
-    a.guide.color === b.guide.color &&
-    Math.round(a.guide.distance) === Math.round(b.guide.distance)
-  );
+  for (let i = 0; i < a.playerHuds.length; i++) {
+    const ap = a.playerHuds[i]!;
+    const bp = b.playerHuds[i]!;
+    if (
+      ap.firstPerson !== bp.firstPerson ||
+      ap.inForklift !== bp.inForklift ||
+      ap.inTruck !== bp.inTruck ||
+      ap.forkliftCabin !== bp.forkliftCabin ||
+      ap.carriedProduct !== bp.carriedProduct ||
+      ap.carriedDest !== bp.carriedDest ||
+      ap.jackProduct !== bp.jackProduct ||
+      ap.aligned !== bp.aligned ||
+      (ap.forkHeight === null ? null : Math.round(ap.forkHeight * 10)) !==
+        (bp.forkHeight === null ? null : Math.round(bp.forkHeight * 10)) ||
+      (ap.vehicleSpeed === null ? null : Math.round(ap.vehicleSpeed * 10)) !==
+        (bp.vehicleSpeed === null ? null : Math.round(bp.vehicleSpeed * 10)) ||
+      !sameGuide(ap.guide, bp.guide)
+    )
+      return false;
+  }
+  return true;
 }
 
 function sameOrders(
@@ -698,15 +1007,23 @@ export function GameCanvas({ game }: { game: Game }) {
   const maxDpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 1.25) : 1;
   const [dpr, setDpr] = useState(maxDpr);
   const [lowFx, setLowFx] = useState(() => game.extra.reduced);
+  const playersCount = useUI((s) => s.players);
+  const onlineRole = useUI((s) => s.onlineRole);
+  const splitPref = useUI((s) => s.splitScreen);
+  const splitActive = isSplitScreenActive(game.level.mode, playersCount, onlineRole, splitPref);
+  const effectiveDpr = splitActive ? Math.min(dpr, 1) : dpr;
   const production = !game.level.mode || game.level.mode === "production";
   runtime.game = game;
+  runtime.splitActive = splitActive;
   useEffect(() => {
     runtime.game = game;
+    runtime.splitActive = splitActive;
     installDebug(game);
     return () => {
+      clearEdgeArrows();
       if (runtime.game === game) runtime.game = null;
     };
-  }, [game]);
+  }, [game, splitActive]);
   return (
     <div
       ref={wrapper}
@@ -722,7 +1039,7 @@ export function GameCanvas({ game }: { game: Game }) {
     >
       <Canvas
         shadows="percentage"
-        dpr={dpr}
+        dpr={effectiveDpr}
         camera={{ fov: 34, near: 0.5, far: 400 }}
         gl={{
           antialias: false,
@@ -757,7 +1074,7 @@ export function GameCanvas({ game }: { game: Game }) {
             game.level.mode === "warehouse" ? 175 : 320,
           ]}
         />
-        <CameraRig game={game} />
+        {splitActive ? <SplitCameraRig game={game} /> : <CameraRig game={game} />}
         <hemisphereLight args={["#dfe9f5", "#4a4033", 0.45]} />
         <SunLight game={game} />
         <Environment resolution={64} frames={1}>
@@ -803,18 +1120,19 @@ export function GameCanvas({ game }: { game: Game }) {
         )}
         <ForkliftView />
         <Fx game={game} />
+        <EventArrowView lowFx={lowFx} splitActive={splitActive} />
         {production && <ItemsView />}
-        <Dust game={game} lowFx={lowFx} />
+        <Dust game={game} lowFx={lowFx || splitActive} />
         <Suspense fallback={null}>
           {production && <StationModels game={game} />}
           <EvolutionScene game={game} lowFx={lowFx} />
-          <PlayersView count={game.players.length} />
+          <PlayersView count={game.players.length} splitActive={splitActive} lowFx={lowFx} />
           <ReadySignal wrapper={wrapper} />
         </Suspense>
         <Stepper game={game} />
         <DebugScene />
         {isPerfEnabled() && <PerfProbe />}
-        <PostFx quality={lowFx || game.extra.reduced ? "baixa" : "alta"} />
+        {!splitActive && <PostFx quality={lowFx || game.extra.reduced ? "baixa" : "alta"} />}
       </Canvas>
     </div>
   );

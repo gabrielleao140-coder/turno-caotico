@@ -188,7 +188,6 @@ export type GameEvent =
   | { type: "oil" }
   | { type: "clean" }
   | { type: "agv" }
-  | { type: "outage"; on: boolean }
   | { type: "tick" }
   | { type: "start" }
   | { type: "end" }

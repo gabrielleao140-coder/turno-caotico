@@ -6,7 +6,7 @@ import { useUI } from "../store";
 export function LogisticsHud() {
   const hud = useUI((s) => s.hud.logistics);
   const forkliftCabin = useUI((s) => s.forkliftCabin);
-  if (!hud) return null;
+  if (!hud || hud.splitActive) return null;
   return (
     <>
       <div className="plate absolute left-3 top-3 max-w-60 rounded-md px-2.5 py-2 text-xs">

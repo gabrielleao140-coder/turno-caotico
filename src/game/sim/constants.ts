@@ -41,8 +41,9 @@ export const T = {
 
   OIL_FIRST: 35,
   OIL_INTERVAL: 28,
-  OIL_DURATION: 16,
   OIL_MAX: 3,
+
+  PANEL_REPAIR_TIME: 2,
 
   COUNTDOWN: 3,
 } as const;

@@ -38,12 +38,7 @@ export const LEVEL_1: LevelDef = {
     { x: 8.2, z: 5 },
     { x: 13.4, z: 5 },
   ],
-  // Três apagões na ala da prensa/solda, distribuídos pelo turno de cinco minutos.
-  outages: [
-    { at: 70, duration: 8, x0: 0, x1: 7 },
-    { at: 155, duration: 9, x0: 0, x1: 7 },
-    { at: 235, duration: 10, x0: 0, x1: 7 },
-  ],
+  outages: [],
   logistics: {
     modal: "rodoviario",
     coinMultiplier: 1,

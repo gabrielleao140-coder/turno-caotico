@@ -21,4 +21,20 @@ describe("controles", () => {
     const i = gamepadToInput({ axes: [0, -1], buttons }, 7);
     expect(i.moveZ).toBeLessThan(-0.9);
   });
+
+  it("jogador 2 gira a câmera com Vírgula e Ponto e controles leem analógico direito", () => {
+    expect(BINDINGS[1]?.lookLeft).toContain("Comma");
+    expect(BINDINGS[1]?.lookRight).toContain("Period");
+    const left = keyboardToInput(new Set(["Comma"]), new Set(), BINDINGS[1]!);
+    const right = keyboardToInput(new Set(["Period"]), new Set(), BINDINGS[1]!);
+    expect(left.lookX).toBeLessThan(0);
+    expect(right.lookX).toBeGreaterThan(0);
+
+    const buttons = Array.from({ length: 16 }, () => ({ pressed: false }));
+    buttons[11] = { pressed: true };
+    const pad = gamepadToInput({ axes: [0, 0, 0.75, -0.5], buttons }, 9);
+    expect(pad.lookX).toBeGreaterThan(0);
+    expect(pad.lookY).toBeLessThan(0);
+    expect(pad.cameraToggle).toBe(true);
+  });
 });

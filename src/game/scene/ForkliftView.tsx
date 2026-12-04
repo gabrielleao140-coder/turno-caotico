@@ -1,5 +1,5 @@
 import { useFrame } from "@react-three/fiber";
-import { useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type * as THREE from "three";
 import { useUI } from "../store";
 import { runtime } from "./runtime";
@@ -14,22 +14,22 @@ export function ForkliftView() {
   const beacon = useRef<THREE.MeshStandardMaterial>(null);
   const forks = useRef<THREE.Group>(null);
   const load = useRef<THREE.Group>(null);
-  useFrame(() => {
+
+  const applyForViewer = useCallback((viewerIdx: number) => {
     const g = runtime.game;
     const o = root.current;
     if (!g || !o) return;
     const driven = g.level.mode === "warehouse";
-    const f = driven ? g.logistics.forklift : g.forklift;
-    o.visible = g.level.mode !== "distribution";
-    o.position.set(f.x, 0, f.z);
-    o.rotation.y = f.heading;
-
     const ui = useUI.getState();
     const online = ui.onlineRole !== null;
-    const viewingForklift = online
-      ? g.logistics.workers[ui.viewPlayer]?.vehicle === "empilhadeira"
-      : g.logistics.truck.driver < 0 && g.logistics.forklift.driver >= 0;
-    const inCabin = driven && viewingForklift && ui.forkliftCabin;
+    const viewingForklift =
+      runtime.splitActive || online
+        ? g.logistics.workers[viewerIdx]?.vehicle === "empilhadeira"
+        : g.logistics.truck.driver < 0 && g.logistics.forklift.driver >= 0;
+    const cabinPref = runtime.splitActive
+      ? (ui.forkliftCabins[viewerIdx] ?? true)
+      : ui.forkliftCabin;
+    const inCabin = driven && viewingForklift && cabinPref;
     if (cabinFrame.current) cabinFrame.current.visible = !inCabin;
     if (lastCabin.current !== inCabin) {
       lastCabin.current = inCabin;
@@ -40,6 +40,28 @@ export function ForkliftView() {
         m.depthWrite = !inCabin;
         m.needsUpdate = true;
       }
+    }
+  }, []);
+
+  useEffect(() => {
+    runtime.viewportHooks.add(applyForViewer);
+    return () => {
+      runtime.viewportHooks.delete(applyForViewer);
+    };
+  }, [applyForViewer]);
+
+  useFrame(() => {
+    const g = runtime.game;
+    const o = root.current;
+    if (!g || !o) return;
+    const driven = g.level.mode === "warehouse";
+    const f = driven ? g.logistics.forklift : g.forklift;
+    o.visible = g.level.mode !== "distribution";
+    o.position.set(f.x, 0, f.z);
+    o.rotation.y = f.heading;
+
+    if (!runtime.splitActive) {
+      applyForViewer(useUI.getState().viewPlayer);
     }
 
     if (forks.current)

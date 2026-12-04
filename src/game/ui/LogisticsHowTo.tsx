@@ -10,20 +10,20 @@ const CONTENT = [
     subtitle: "Os produtos da fase 1 chegam ao recebimento em paletes identificados por cor.",
     steps: [
       [
-        "1 · Paleteiras por produto",
-        "Há três paleteiras coloridas: amarela (Lanterna), azul (Rádio) e verde (Controle). Cada uma só pega o seu produto; a empilhadeira pega qualquer palete.",
+        "1 · Pegar e soltar com botão",
+        "Na paleteira ou empilhadeira, alinhe de frente em baixa velocidade e aperte Espaço (J2: K · controle: A) para pegar. Apertar longe de vagas solta o palete no piso sem multa.",
       ],
       [
-        "2 · Bloco e LIFO",
-        "Guarde cada produto no seu Bloco (A, B ou C) ou no corredor do porta-paletes da mesma cor. No bloco, vale LIFO: só o palete da frente e de cima pode ser retirado.",
+        "2 · Paleteiras, Bloco e LIFO",
+        "Cada paleteira colorida só pega seu produto; a empilhadeira pega qualquer um. Alinhe à vaga (verde = válida, vermelha = inválida) e aperte Espaço para guardar. No bloco vale LIFO.",
       ],
       [
         "3 · Nível 2 e garfo alto",
-        "O nível 1 aceita paleteira ou empilhadeira. O nível 2 (bloco ou porta-paletes) exige a empilhadeira com o garfo acima de 0,9 m (teclas R/F).",
+        "Piso e nível 1 pedem garfo baixo; o nível 2 exige empilhadeira com o garfo acima de 0,9 m (R/F ou ]/[).",
       ],
       [
         "4 · Expedição por destino",
-        "Depois de armazenar, leve o palete à faixa da Expedição correspondente ao destino (Casa Azul ou Casa Laranja).",
+        "Após armazenar, leve o palete à faixa da Expedição da cor certa (Casa Azul ou Laranja), alinhe de frente com garfo baixo e aperte Espaço para expedir.",
       ],
       [
         "5 · Caixas e caminhão",
@@ -39,7 +39,7 @@ const CONTENT = [
       ],
       [
         "8 · Óleo no piso",
-        "Perto da poça, E/ENTER limpa por 1,5 s e dá +5 coins. Mover ou sofrer interrupção cancela a limpeza.",
+        "A poça permanece no piso até ser limpa. Perto da poça, E/ENTER limpa por 1,5 s e dá +5 coins. Mover ou sofrer interrupção cancela a limpeza.",
       ],
     ],
   },
@@ -55,7 +55,7 @@ const CONTENT = [
       ["3 · Distribua", "Leve a carga à área com a mesma cor e sinalização da etiqueta."],
       [
         "4 · Evite infrações",
-        "Leia a etiqueta antes de distribuir; modal errado, atraso ou queda de carga tiram pontos. E/ENTER limpa poças de óleo.",
+        "Leia a etiqueta antes de distribuir; modal errado, atraso ou queda de carga tiram pontos. Poças de óleo ficam no piso até serem limpas com E/ENTER.",
       ],
     ],
   },
@@ -87,9 +87,10 @@ export function LogisticsHowTo({ level }: { level: number }) {
           </div>
           {level === 1 && (
             <div className="mt-5 border-t border-border pt-3 text-sm">
-              <strong>Câmera compartilhada:</strong> a pé, primeira pessoa com mouse/analógico
-              direito; nos veículos, acompanha por trás. X interage e Y entra no caminhão no
-              controle. Esc pausa e libera o mouse.
+              <strong>Câmera e tela dividida:</strong> em 2–4 jogadores locais, cada um tem seu
+              quadrante (1 jogador usa mouse e <b>C</b>/<b>R3</b> na empilhadeira; Jogador 2 gira a
+              câmera com <b>,</b> e <b>.</b> ou analógico direito; jogadores 3 e 4 usam controles
+              com analógico direito e <b>R3</b>). Esc pausa e libera o mouse.
             </div>
           )}
           <div className="mt-6 flex justify-end gap-2">

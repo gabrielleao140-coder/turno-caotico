@@ -2,6 +2,7 @@ import { useGLTF } from "@react-three/drei";
 import { useMemo } from "react";
 import * as THREE from "three";
 import { SkeletonUtils } from "three-stdlib";
+import { CHARACTER_APPEARANCE, type CharacterVariant } from "./characterAction";
 
 import boxSmall from "@/assets/models/f-box-small.glb.asset.json";
 import cone from "@/assets/models/f-cone.glb.asset.json";
@@ -68,16 +69,18 @@ export function fitObject(src: THREE.Object3D, opts: FitOpts, skinned = false) {
 }
 
 /** Restore the worker palette without tinting the whole model or sharing materials. */
-export function applyWorkerPalette(root: THREE.Object3D, skin: string) {
+export function applyWorkerPalette(root: THREE.Object3D, skin: string, variant?: CharacterVariant) {
+  const resolvedVariant: CharacterVariant = variant ?? (skin === SKIN_TONES.lumi ? "lumi" : "beni");
+  const outfit = CHARACTER_APPEARANCE[resolvedVariant];
   const palette = [
     skin,
-    "#4f8bea",
-    "#4b4fd6",
-    "#ebcb82",
-    "#e8871a",
-    "#382520",
+    outfit.shirt,
+    outfit.overallsOrPants,
+    outfit.reflective,
+    outfit.beltOrTrim,
+    outfit.hair,
     "#29262a",
-    "#e8d3a0",
+    outfit.boots,
   ];
   root.traverse((object) => {
     const mesh = object as THREE.Mesh;
@@ -128,21 +131,44 @@ export function applyWorkerPalette(root: THREE.Object3D, skin: string) {
         const y = position.getY(i);
         const x = Math.abs(position.getX(i));
         let role: number | undefined;
-        if (col === 2 && row === 2)
+        if (col === 2 && row === 2) {
           role = 0; // skin, not clothing
-        else if (head) {
+        } else if (head) {
           if (col === 0 && row === 2)
             role = 5; // hair
           else if (col === 0 && (row === 1 || row === 3))
             role = 3; // cap/headband
           else if (col === 3 && row === 3) role = 6; // eyes/smile
-        } else {
-          if ((col === 2 && row === 1) || (col === 0 && row === 1) || (col === 3 && row === 3)) {
-            role = y < 0.031 ? 6 : y < 0.17 ? 2 : 1;
-            if (y > 0.166 && y < 0.205) role = 4;
+        } else if (resolvedVariant === "lumi") {
+          if (col === 2 && row === 1) {
+            role = y < 0.031 ? 6 : 2; // purple overalls pants
           } else if (col === 0 && row === 3) {
-            role = y < 0.205 ? 4 : y < 0.24 ? 4 : x > 0.115 && y < 0.285 ? 3 : 1;
-          } else if ((col === 1 || col === 7) && row === 3) role = y < 0.01 ? 6 : 7;
+            // sleeves & upper collar in light-yellow shirt; overalls bib & straps in purple
+            role = x > 0.13 ? 1 : y > 0.312 && x < 0.11 ? 1 : 2;
+          } else if ((col === 3 || col === 7) && row === 3) {
+            role = y < 0.01 ? 6 : 7;
+          }
+        } else {
+          if ((col === 3 && row === 3) || (col === 0 && row === 1)) {
+            if (y < 0.031) role = 6;
+            else if (y < 0.048)
+              role = 7; // beige boots upper
+            else if (y < 0.072)
+              role = 3; // reflective ankle band
+            else if (y < 0.166)
+              role = 2; // blue pants
+            else if (y < 0.205)
+              role = 4; // orange belt
+            else if (y < 0.228)
+              role = 3; // reflective waist band
+            else if (x > 0.155 && y > 0.235 && y < 0.275)
+              role = 3; // reflective sleeve band
+            else role = 1; // blue shirt
+          } else if (col === 0 && row === 3) {
+            role = y < 0.23 ? 3 : 1; // belt buckle / reflective chest trim & shirt
+          } else if (col === 1 && row === 3) {
+            role = y < 0.01 ? 6 : 7; // beige boots
+          }
         }
         if (role === undefined) continue;
         const localU = Math.min(0.95, Math.max(0.05, u * 8 - col));

@@ -1,5 +1,7 @@
+import { EventEdgeArrowsHud } from "./EventEdgeArrowsHud";
 import { EvolutionHud } from "./EvolutionHud";
 import { LogisticsHud } from "./LogisticsHud";
+import { SplitWarehouseHud } from "./SplitWarehouseHud";
 import { Coins, Pause, TriangleAlert, Volume2, VolumeX, Zap } from "lucide-react";
 import { PLAYER_COLORS } from "../colors";
 import { useUI } from "../store";
@@ -83,8 +85,10 @@ function ClockScoreHud() {
   const muted = useUI((s) => s.muted);
   const setMuted = useUI((s) => s.setMuted);
   const setPaused = useUI((s) => s.setPaused);
+  const splitActive = useUI((s) => Boolean(s.hud.logistics?.splitActive));
   const mult = comboMultiplier(combo);
   const lowTime = timeLeft <= 15 && phase === "playing";
+  if (splitActive) return null;
 
   return (
     <div className="absolute right-3 top-3 flex flex-col items-end gap-2">
@@ -158,8 +162,10 @@ function ToastsHud() {
 }
 
 function HintsHud() {
+  const splitActive = useUI((s) => Boolean(s.hud.logistics?.splitActive));
   const hints = useUI((s) => s.hud.hints);
   const names = useUI((s) => s.onlineRun?.config.names ?? s.progress.names);
+  if (splitActive) return null;
   const shared = hints.find((h) => h.player === null) ?? null;
   const steps = hints.filter((h) => h.player !== null);
   return (
@@ -275,8 +281,10 @@ function ControlsHintHud() {
 export function Hud() {
   return (
     <div className="pointer-events-none absolute inset-0 select-none">
+      <EventEdgeArrowsHud />
       <EvolutionHud />
       <LogisticsHud />
+      <SplitWarehouseHud />
       <OrdersHud />
       <ClockScoreHud />
       <UnstableNetHud />

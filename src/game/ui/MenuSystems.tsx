@@ -72,14 +72,26 @@ export function MenuSystems() {
           </label>
         ))}
       </div>
-      <label className="flex items-center gap-2 text-sm font-semibold">
-        <input
-          type="checkbox"
-          checked={ui.progress.reduced}
-          onChange={(e) => ui.setReduced(e.target.checked)}
-        />{" "}
-        Reduzir efeitos
-      </label>
+      <div className="flex flex-wrap items-center gap-6">
+        <label className="flex items-center gap-2 text-sm font-semibold">
+          <input
+            type="checkbox"
+            checked={ui.progress.reduced}
+            onChange={(e) => ui.setReduced(e.target.checked)}
+          />{" "}
+          Reduzir efeitos
+        </label>
+        {ui.players >= 2 && ui.selectedLevel === 1 && !ui.onlineRole && (
+          <label className="flex items-center gap-2 text-sm font-semibold">
+            <input
+              type="checkbox"
+              checked={ui.splitScreen}
+              onChange={(e) => ui.setSplitScreen(e.target.checked)}
+            />{" "}
+            Tela dividida (Fase 2)
+          </label>
+        )}
+      </div>
       <section className="border-t border-border pt-4">
         <h2 className="mb-3 flex items-center gap-2 font-display text-2xl font-bold">
           <Wifi /> Multiplayer Online · 2 jogadores

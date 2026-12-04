@@ -325,12 +325,21 @@ describe("Turno Caótico", () => {
     expect(g.logistics.workers[0]?.vehicle).toBeNull();
     expect(g.logistics.forklift.driver).toBe(-1);
   });
-  it("olhar para a direita aumenta yaw e olhar para baixo reduz pitch sem mudar sensibilidade", () => {
-    const g = createGame(LEVEL_2, 1);
+  it("olhar para a direita aumenta yaw e olhar para baixo reduz pitch para qualquer jogador", () => {
+    const g = createGame(LEVEL_2, 4);
     g.phase = "playing";
-    step(g, 0.05, [{ ...EMPTY_INPUT, lookX: 100, lookY: 100 }]);
-    expect(g.logistics.workers[0]?.yaw).toBe(0.25);
-    expect(g.logistics.workers[0]?.pitch).toBe(-0.2);
+    step(g, 0.05, [
+      { ...EMPTY_INPUT, lookX: 100, lookY: 100 },
+      { ...EMPTY_INPUT, lookX: -40, lookY: 50 },
+      { ...EMPTY_INPUT, lookX: 80, lookY: 0 },
+      { ...EMPTY_INPUT, lookX: 0, lookY: -50 },
+    ]);
+    expect(g.logistics.workers[0]?.yaw).toBeCloseTo(0.25);
+    expect(g.logistics.workers[0]?.pitch).toBeCloseTo(-0.2);
+    expect(g.logistics.workers[1]?.yaw).toBeCloseTo(-0.1);
+    expect(g.logistics.workers[1]?.pitch).toBeCloseTo(-0.1);
+    expect(g.logistics.workers[2]?.yaw).toBeCloseTo(0.2);
+    expect(g.logistics.workers[3]?.pitch).toBeCloseTo(0.1);
   });
   it("AGV leva a carga, descarrega e dá 4 coins sem permitir repetir recompensa na mesma rota", () => {
     const g = createGame(LEVEL_2, 1);
@@ -476,12 +485,11 @@ describe("Turno Caótico", () => {
     s.workers[0]!.jack = lanternaJackIdx;
     jack.owner = 0;
     p.pos = { x: 5.0, z: 20 };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(jack.cargo).toBe(-1);
     expect(g.extra.notices.some((n) => n.text.includes("Esta paleteira é do produto"))).toBe(true);
 
-    // Empilhadeira pega qualquer produto
-    radioCargo.cooldown = 0;
+    // Empilhadeira pega qualquer produto ao apertar pick alinhada e parada
     s.workers[0]!.jack = -1;
     jack.owner = -1;
     s.workers[0]!.vehicle = "empilhadeira";
@@ -490,7 +498,7 @@ describe("Turno Caótico", () => {
     s.forklift.x = 5;
     s.forklift.z = 20;
     s.forklift.heading = Math.PI / 2;
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, pick: true }]);
     expect(s.forklift.cargo).toBe(radioCargo.id);
   });
 
@@ -527,65 +535,59 @@ describe("Turno Caótico", () => {
         q.level === 1,
     )!;
 
-    // Produto errado no Bloco A dá penalidade
+    // Produto errado no Bloco A dá penalidade ao tentar guardar
     s.workers[0]!.vehicle = "empilhadeira";
     s.forklift.driver = 0;
     s.forklift.forkHeight = 0.2;
     s.forklift.cargo = radio.id;
     radio.holder = { type: "forklift", id: 0 };
-    radio.cooldown = 0;
     s.forklift.x = backSlot.x - 1;
     s.forklift.z = backSlot.z;
     s.forklift.heading = Math.PI / 2;
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, pick: true }]);
     expect(g.extra.infractions).toBe(1);
     expect(backSlot.cargo).toBe(-1);
 
-    // Guarda lanterna no fundo 3 (nível 1) com empilhadeira (garfo baixo)
+    // Guarda lanterna no fundo 3 (nível 1) com empilhadeira (garfo baixo) ao apertar pick
     s.forklift.cargo = lanterns[0]!.id;
     radio.holder = null;
     lanterns[0]!.holder = { type: "forklift", id: 0 };
-    lanterns[0]!.cooldown = 0;
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, pick: true }]);
     expect(backSlot.cargo).toBe(lanterns[0]!.id);
 
     // Tentativa de colocar no nível 2 sem levantar garfo (> 0,9) bloqueia e emite aviso
     lanterns[1]!.holder = { type: "forklift", id: 0 };
     s.forklift.cargo = lanterns[1]!.id;
-    lanterns[1]!.cooldown = 0;
     s.forklift.forkHeight = 0.85;
     s.forklift.x = backTopSlot.x - 1;
     s.forklift.z = backTopSlot.z;
-    // Simula ocupação do fundo 2/1 para forçar tentativa no nível 2 acima de fundo 3: usa corredor porta-paletes nível 2
+    // Simula ocupação do nível 1 no porta-paletes para isolar o nível 2
     const rackL2 = s.slots.find(
       (q) => q.kind === "portaPaletes" && q.product === "lanterna" && q.bay === 1 && q.level === 1,
     )!;
     const rackL1 = s.slots.find(
       (q) => q.kind === "portaPaletes" && q.product === "lanterna" && q.bay === 1 && q.level === 0,
     )!;
-    // Ocupa nível 0 primeiro para testar nível 1 isolado no porta-paletes
     rackL1.cargo = 999;
     s.forklift.x = rackL2.x;
-    s.forklift.z = rackL2.z + 0.1;
-    s.forklift.heading = 0;
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    s.forklift.z = rackL2.z + 1.9;
+    s.forklift.heading = Math.PI;
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, pick: true }]);
     expect(rackL2.cargo).toBe(-1);
 
     // Com garfo > 0,9 armazena no nível 2 do porta-paletes
     s.forklift.forkHeight = 1.05;
-    lanterns[1]!.cooldown = 0;
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, pick: true }]);
     expect(rackL2.cargo).toBe(lanterns[1]!.id);
 
     // LIFO no bloco: preenche fundo 2 (na frente do fundo 3) e tenta retirar o fundo 3 antes -> bloqueado
     s.forklift.forkHeight = 0.2;
     s.forklift.cargo = lanterns[2]!.id;
     lanterns[2]!.holder = { type: "forklift", id: 0 };
-    lanterns[2]!.cooldown = 0;
     s.forklift.x = midSlot.x - 1;
     s.forklift.z = midSlot.z;
     s.forklift.heading = Math.PI / 2;
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, pick: true }]);
     expect(midSlot.cargo).toBe(lanterns[2]!.id);
 
     // Tenta retirar fundo 3 enquanto fundo 2 está na frente com paleteira de lanterna
@@ -595,23 +597,20 @@ describe("Turno Caótico", () => {
     s.forklift.driver = -1;
     s.workers[0]!.jack = lanternaJackIdx;
     j.owner = 0;
-    lanterns[0]!.cooldown = 0;
     p.pos = { x: backSlot.x - 1.1, z: backSlot.z };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(j.cargo).toBe(-1);
     expect(g.extra.notices.some((n) => n.text.includes("LIFO"))).toBe(true);
 
     // Retira fundo 2 primeiro, depois consegue retirar fundo 3
-    lanterns[2]!.cooldown = 0;
     p.pos = { x: midSlot.x - 1.1, z: midSlot.z };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(j.cargo).toBe(lanterns[2]!.id);
 
     j.cargo = -1;
     lanterns[2]!.holder = null;
-    lanterns[0]!.cooldown = 0;
     p.pos = { x: backSlot.x - 1.1, z: backSlot.z };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(j.cargo).toBe(lanterns[0]!.id);
   });
 
@@ -627,29 +626,27 @@ describe("Turno Caótico", () => {
     j.owner = 0;
     j.cargo = c.id;
     c.holder = { type: "jack", id: jackIdx };
-    c.cooldown = 0;
 
-    // Sem storedOnce não expede
+    // Sem storedOnce não expede (e não solta no chão por estar na faixa)
     p.pos = { x: EXPEDITION_LANES.azul.x - 1.2, z: EXPEDITION_LANES.azul.z };
-    p.facing = { x: 1, z: 0 };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(s.expedited).toBe(0);
+    expect(j.cargo).toBe(c.id);
     expect(g.extra.notices.some((n) => n.text.includes("Armazene o palete antes"))).toBe(true);
 
     // Após armazenagem, destino errado penaliza
     c.storedOnce = true;
-    c.cooldown = 0;
     p.pos = { x: EXPEDITION_LANES.laranja.x - 1.2, z: EXPEDITION_LANES.laranja.z };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(g.extra.infractions).toBe(1);
     expect(s.expedited).toBe(0);
 
-    // Na faixa da cor certa, expede e indica o destino no nearestTargetPosition
+    // Na faixa da cor certa, indica o destino no nearestTargetPosition e expede ao apertar pick
+    p.pos = { x: EXPEDITION_LANES.azul.x - 1.2, z: EXPEDITION_LANES.azul.z };
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0 }]);
     const target = nearestTargetPosition(g, 0);
     expect(target?.label).toContain("Casa Azul");
-    c.cooldown = 0;
-    p.pos = { x: EXPEDITION_LANES.azul.x - 1.2, z: EXPEDITION_LANES.azul.z };
-    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0 }]);
+    stepLogistics(g, 0.05, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0, pick: true }]);
     expect(s.expedited).toBe(1);
     expect(g.stats.delivered).toBe(1);
     expect(c.status).toBe("expedido");
@@ -683,6 +680,14 @@ describe("Turno Caótico", () => {
       }
     };
 
+    const pickFace = (tx: number, tz: number) => {
+      const yaw = Math.atan2(tx - p.pos.x, -(tz - p.pos.z));
+      for (let i = 0; i < 6 && Math.hypot(p.vel.x, p.vel.z) >= 0.9; i++) {
+        step(g, dt, [{ ...EMPTY_INPUT, yaw, pitch: 0 }]);
+      }
+      step(g, dt, [{ ...EMPTY_INPUT, yaw, pitch: 0, pick: true }]);
+    };
+
     const meta = contractTarget(2, 1);
     let safety = 0;
     while (g.stats.delivered < meta && safety++ < 12) {
@@ -691,24 +696,32 @@ describe("Turno Caótico", () => {
       const jackIdx = s.jacks.findIndex((j) => j.product === pallet.product);
       const jack = s.jacks[jackIdx]!;
 
-      // Solta paleteira anterior se for de outro produto
-      if (s.workers[0]!.jack >= 0 && s.workers[0]!.jack !== jackIdx) {
+      // Solta paleteira anterior se for de outro produto, sem empilhar em cima de outra já estacionada
+      const curJack = s.workers[0]!.jack;
+      if (curJack >= 0 && curJack !== jackIdx) {
+        if (
+          s.jacks.some(
+            (other, oi) => oi !== curJack && Math.hypot(p.pos.x - other.x, p.pos.z - other.z) < 2.2,
+          )
+        ) {
+          walkTo(p.pos.x - 1.8, p.pos.z, 0.35);
+        }
         step(g, dt, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, interactPressed: true }]);
       }
       if (s.workers[0]!.jack !== jackIdx) {
-        walkTo(jack.x, jack.z, 0.9);
+        walkTo(jack.x, jack.z, 0.35);
         step(g, dt, [{ ...EMPTY_INPUT, yaw: 0, pitch: 0, interactPressed: true }]);
       }
       expect(s.workers[0]!.jack).toBe(jackIdx);
 
-      // Pega o palete no recebimento (ou outro do mesmo produto no caminho)
+      // Aproxima e aperta o botão de pegar apontado para o palete
       walkTo(pallet.x, pallet.z + 1.0, 0.35);
-      for (let i = 0; i < 6 && jack.cargo < 0; i++) stepZero();
+      pickFace(pallet.x, pallet.z);
       expect(jack.cargo).toBeGreaterThan(0);
       const picked = s.cargo.find((c) => c.id === jack.cargo)!;
       expect(picked.product).toBe(pallet.product);
 
-      // Armazena no bloco (sempre livre no corredor sul até o bloco)
+      // Armazena no bloco (sempre livre no corredor sul até o bloco) apertando o botão
       const slot = s.slots.find(
         (q) =>
           q.kind === "bloco" &&
@@ -726,22 +739,19 @@ describe("Turno Caótico", () => {
           ),
       )!;
       walkTo(slot.x, slot.z + 0.9, 0.45);
-      for (let i = 0; i < 30 && !picked.storedOnce; i++) stepZero();
+      pickFace(slot.x, slot.z);
       expect(picked.storedOnce).toBe(true);
 
-      // Recua para o corredor e aguarda cooldown antes de retirar do bloco
+      // Recua > 1,5 tile antes de voltar e retirar do bloco
       walkTo(slot.x, ZONES.bloco.z1 + 2.5, 0.5);
-      for (let i = 0; i < 28; i++) stepZero();
       walkTo(picked.x, picked.z + 1.0, 0.35);
-      for (let i = 0; i < 8 && jack.cargo < 0; i++) stepZero();
+      pickFace(picked.x, picked.z);
       expect(jack.cargo).toBe(picked.id);
 
       walkTo(p.pos.x, ZONES.bloco.z1 + 2.5, 0.6);
       const lane = EXPEDITION_LANES[picked.destColor];
       walkTo(lane.x - 1.2, lane.z, 0.6);
-      for (let i = 0; i < 30 && picked.status !== "expedido"; i++) {
-        step(g, dt, [{ ...EMPTY_INPUT, yaw: Math.PI / 2, pitch: 0 }]);
-      }
+      pickFace(lane.x, lane.z);
       expect(picked.status).toBe("expedido");
     }
 

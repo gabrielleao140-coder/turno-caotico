@@ -1,13 +1,15 @@
-import { Billboard, Html } from "@react-three/drei";
+import { Html } from "@react-three/drei";
 import { useFrame } from "@react-three/fiber";
-import { useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useUI } from "../store";
+import { isSplitScreenActive } from "./splitLayout";
 import { getGuestLook } from "../network";
 import {
   MODAL_COLORS,
   MODAL_LABEL,
   targetAlignmentInfo,
+  warehouseVehiclePrompt,
   type LogisticsCargo,
   type PalletJack,
 } from "../sim/logistics";
@@ -86,16 +88,13 @@ function AreaSign({
 }) {
   const texture = useMemo(() => signTexture(text, "#263035", color), [text, color]);
   return (
-    <Billboard position={position}>
-      <mesh>
-        <planeGeometry args={[width, width * 0.25]} />
-        <meshBasicMaterial map={texture} transparent />
-      </mesh>
-    </Billboard>
+    <sprite position={position} scale={[width, width * 0.25, 1]}>
+      <spriteMaterial map={texture} transparent depthWrite={false} />
+    </sprite>
   );
 }
 
-function WarehouseShell() {
+function WarehouseShell({ splitActive }: { splitActive: boolean }) {
   const floor = useMemo(() => concreteTexture(), []);
   const grain = useMemo(() => grainTexture([16, 10]), []);
   const hallW = HALL_WALL.east - HALL_WALL.west + 1;
@@ -220,7 +219,7 @@ function WarehouseShell() {
         <planeGeometry args={[hallW, hallD]} />
         <meshStandardMaterial map={floor} color="#9aa7a8" roughnessMap={grain} roughness={0.95} />
       </mesh>
-      <WarehouseWorld />
+      <WarehouseWorld splitActive={splitActive} />
       <Instances parts={parts} />
       {ZONE_LIST.map((zone) => {
         const center = zoneCenter(zone);
@@ -284,7 +283,8 @@ function TargetHighlight() {
   const bayRoot = useRef<THREE.Group>(null);
   const bayMat = useRef<THREE.MeshBasicMaterial>(null);
   const palletRing = useRef<THREE.Group>(null);
-  useFrame((state) => {
+
+  const applyForViewer = useCallback((viewerIdx: number, elapsed: number) => {
     const g = runtime.game;
     const gr = guideRoot.current;
     const br = bayRoot.current;
@@ -297,14 +297,14 @@ function TargetHighlight() {
       return;
     }
     const ui = useUI.getState();
-    let idx = 0;
-    if (ui.onlineRole !== null) {
-      idx = ui.viewPlayer;
-    } else if (g.logistics.forklift.driver >= 0) {
-      idx = g.logistics.forklift.driver;
-    } else {
-      const jackOwner = g.logistics.jacks.find((j) => j.owner >= 0)?.owner;
-      idx = jackOwner !== undefined && jackOwner >= 0 ? jackOwner : 0;
+    let idx = viewerIdx;
+    if (!runtime.splitActive && ui.onlineRole === null) {
+      if (g.logistics.forklift.driver >= 0) {
+        idx = g.logistics.forklift.driver;
+      } else {
+        const jackOwner = g.logistics.jacks.find((j) => j.owner >= 0)?.owner;
+        idx = jackOwner !== undefined && jackOwner >= 0 ? jackOwner : 0;
+      }
     }
     const target = targetAlignmentInfo(g, idx);
     if (!target) {
@@ -313,42 +313,53 @@ function TargetHighlight() {
       pr.visible = false;
       return;
     }
-    const pulse = g.extra.reduced ? 1 : 1 + Math.sin(state.clock.elapsedTime * 6) * 0.08;
-    const highlightColor = target.aligned ? "#3ecf8e" : target.color;
+    const pulse = g.extra.reduced ? 1 : 1 + Math.sin(elapsed * 6) * 0.08;
+    const highlightColor = target.valid ? "#3ecf8e" : "#ef4444";
 
     gr.visible = true;
     gr.position.set(target.x, 0.045, target.z);
     gr.scale.set(pulse, 1, pulse);
     if (guideMat.current) {
       guideMat.current.color.set(highlightColor);
-      guideMat.current.opacity = target.aligned ? 0.95 : 0.72;
+      guideMat.current.opacity = target.valid ? (target.aligned ? 0.95 : 0.72) : 0.9;
     }
 
     br.visible = true;
     br.position.set(target.slotX, target.slotY, target.slotZ);
     if (bayMat.current) {
       bayMat.current.color.set(highlightColor);
-      bayMat.current.opacity = target.aligned ? 0.48 : 0.16;
+      bayMat.current.opacity = target.valid ? (target.aligned ? 0.52 : 0.24) : 0.48;
     }
 
-    pr.visible = target.aligned;
-    if (target.aligned) {
+    pr.visible = target.valid && target.aligned;
+    if (pr.visible) {
       pr.position.set(target.cargoX, 0.048, target.cargoZ);
       pr.scale.set(pulse, 1, pulse);
     }
+  }, []);
+
+  useEffect(() => {
+    runtime.viewportHooks.add(applyForViewer);
+    return () => {
+      runtime.viewportHooks.delete(applyForViewer);
+    };
+  }, [applyForViewer]);
+
+  useFrame((state) => {
+    if (!runtime.splitActive) applyForViewer(useUI.getState().viewPlayer, state.clock.elapsedTime);
   });
   return (
     <group>
       <group ref={guideRoot} visible={false}>
         <mesh rotation-x={-Math.PI / 2}>
           <ringGeometry args={[0.45, 0.65, 24]} />
-          <meshBasicMaterial ref={guideMat} color="#f2c230" transparent opacity={0.72} />
+          <meshBasicMaterial ref={guideMat} color="#3ecf8e" transparent opacity={0.72} />
         </mesh>
       </group>
       <group ref={bayRoot} visible={false}>
         <mesh rotation-x={-Math.PI / 2}>
           <planeGeometry args={[1.08, 0.98]} />
-          <meshBasicMaterial ref={bayMat} color="#3ecf8e" transparent opacity={0.16} />
+          <meshBasicMaterial ref={bayMat} color="#3ecf8e" transparent opacity={0.24} />
         </mesh>
       </group>
       <group ref={palletRing} visible={false}>
@@ -358,6 +369,123 @@ function TargetHighlight() {
         </mesh>
       </group>
     </group>
+  );
+}
+
+function VehicleContextPrompt() {
+  const sprite = useRef<THREE.Sprite>(null);
+  const lastKey = useRef("");
+  const badge = useMemo(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 112;
+    const ctx = canvas.getContext("2d");
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = 4;
+    return { canvas, ctx, texture };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      badge.texture.dispose();
+    };
+  }, [badge]);
+
+  const applyForViewer = useCallback(
+    (viewerIdx: number) => {
+      const g = runtime.game;
+      const sp = sprite.current;
+      if (!g || !sp) return;
+      const ui = useUI.getState();
+      if (g.level.mode !== "warehouse" || ui.screen !== "game" || ui.paused || ui.tutorial) {
+        sp.visible = false;
+        return;
+      }
+      let idx = viewerIdx;
+      if (!runtime.splitActive && ui.onlineRole === null) {
+        if (g.logistics.forklift.driver >= 0) {
+          idx = g.logistics.forklift.driver;
+        } else {
+          const jackOwner = g.logistics.jacks.find((j) => j.owner >= 0)?.owner;
+          idx = jackOwner !== undefined && jackOwner >= 0 ? jackOwner : 0;
+        }
+      }
+      const prompt = warehouseVehiclePrompt(g, idx, ui.onlineRole !== null);
+      const w = g.logistics.workers[idx];
+      if (!prompt || !w) {
+        sp.visible = false;
+        return;
+      }
+      if (w.vehicle === "empilhadeira") {
+        const f = g.logistics.forklift;
+        sp.position.set(f.x + Math.sin(f.heading) * 1.35, 1.55, f.z + Math.cos(f.heading) * 1.35);
+      } else if (w.jack >= 0) {
+        const j = g.logistics.jacks[w.jack];
+        if (!j) {
+          sp.visible = false;
+          return;
+        }
+        sp.position.set(j.x + Math.sin(j.heading) * 0.4, 1.15, j.z + Math.cos(j.heading) * 0.4);
+      } else {
+        sp.visible = false;
+        return;
+      }
+
+      const nextKey = `${prompt.tone}:${prompt.text}`;
+      if (lastKey.current !== nextKey && badge.ctx) {
+        lastKey.current = nextKey;
+        const { ctx, canvas, texture } = badge;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const bg =
+          prompt.tone === "warn"
+            ? "rgba(38, 16, 20, 0.92)"
+            : prompt.tone === "ready"
+              ? "rgba(14, 34, 28, 0.92)"
+              : "rgba(22, 28, 34, 0.9)";
+        const border =
+          prompt.tone === "warn" ? "#ef4444" : prompt.tone === "ready" ? "#3ecf8e" : "#f2c230";
+        const fg =
+          prompt.tone === "warn" ? "#fecaca" : prompt.tone === "ready" ? "#a7f3d0" : "#f8fafc";
+
+        ctx.fillStyle = bg;
+        ctx.beginPath();
+        ctx.roundRect(10, 10, canvas.width - 20, canvas.height - 20, 20);
+        ctx.fill();
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 6;
+        ctx.stroke();
+
+        ctx.fillStyle = fg;
+        ctx.font =
+          prompt.text.length > 34
+            ? '800 30px "Inter", system-ui, sans-serif'
+            : '800 34px "Inter", system-ui, sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(prompt.text, canvas.width / 2, canvas.height / 2 + 2, canvas.width - 52);
+        texture.needsUpdate = true;
+      }
+      sp.visible = true;
+    },
+    [badge],
+  );
+
+  useEffect(() => {
+    runtime.viewportHooks.add(applyForViewer);
+    return () => {
+      runtime.viewportHooks.delete(applyForViewer);
+    };
+  }, [applyForViewer]);
+
+  useFrame(() => {
+    if (!runtime.splitActive) applyForViewer(useUI.getState().viewPlayer);
+  });
+
+  return (
+    <sprite ref={sprite} visible={false} scale={[2.15, 0.38, 1]} renderOrder={10}>
+      <spriteMaterial map={badge.texture} transparent depthWrite={false} depthTest={false} />
+    </sprite>
   );
 }
 
@@ -446,7 +574,15 @@ function DistributionShell({ game }: { game: Game }) {
   );
 }
 
-function CargoView({ cargo, index }: { cargo: LogisticsCargo; index: number }) {
+function CargoView({
+  cargo,
+  index,
+  splitActive,
+}: {
+  cargo: LogisticsCargo;
+  index: number;
+  splitActive: boolean;
+}) {
   const root = useRef<THREE.Group>(null);
   const tag = useRef<THREE.Group>(null);
   const text = useRef<HTMLSpanElement>(null);
@@ -456,7 +592,7 @@ function CargoView({ cargo, index }: { cargo: LogisticsCargo; index: number }) {
   const backDestMat = useRef<THREE.MeshStandardMaterial>(null);
   const lastText = useRef("");
   const lastDisplay = useRef<string | null>(null);
-  const show = useUI((s) => s.screen === "game" && !s.paused && !s.tutorial);
+  const show = useUI((s) => s.screen === "game" && !s.paused && !s.tutorial) && !splitActive;
   const initialColor = cargo.product ? PRODUCT_COLORS[cargo.product] : MODAL_COLORS[cargo.modal];
   useFrame(() => {
     const g = runtime.game;
@@ -568,33 +704,48 @@ function JackView({ jack, index }: { jack: PalletJack; index: number }) {
   const root = useRef<THREE.Group>(null);
   const handle = useRef<THREE.Group>(null);
   const color = jack.product ? PRODUCT_COLORS[jack.product] : ORANGE;
+
+  const applyForViewer = useCallback(
+    (viewerIdx: number) => {
+      const g = runtime.game;
+      const j = g?.logistics.jacks[index];
+      if (!g || !root.current || !j) return;
+      const ui = useUI.getState();
+      const viewId = runtime.splitActive || ui.onlineRole !== null ? viewerIdx : 0;
+      const viewPlayer = g.players[viewId];
+      const viewWorker = g.logistics.workers[viewId];
+      const isLocalFp =
+        g.level.mode === "warehouse" &&
+        j.owner === viewId &&
+        Boolean(viewPlayer) &&
+        !viewPlayer?.cleaning &&
+        !viewWorker?.vehicle;
+      if (isLocalFp && viewPlayer) {
+        const yaw =
+          ui.onlineRole === "guest" && viewId === 1 ? getGuestLook().yaw : (viewWorker?.yaw ?? 0);
+        const fx = Math.sin(yaw);
+        const fz = -Math.cos(yaw);
+        root.current.position.set(viewPlayer.pos.x + fx * 1.08, 0, viewPlayer.pos.z + fz * 1.08);
+        root.current.rotation.y = Math.atan2(fx, fz);
+        if (handle.current) handle.current.rotation.x = -0.36;
+      } else {
+        root.current.position.set(j.x, 0, j.z);
+        root.current.rotation.y = j.heading;
+        if (handle.current) handle.current.rotation.x = 0;
+      }
+    },
+    [index],
+  );
+
+  useEffect(() => {
+    runtime.viewportHooks.add(applyForViewer);
+    return () => {
+      runtime.viewportHooks.delete(applyForViewer);
+    };
+  }, [applyForViewer]);
+
   useFrame(() => {
-    const g = runtime.game;
-    const j = g?.logistics.jacks[index];
-    if (!g || !root.current || !j) return;
-    const ui = useUI.getState();
-    const viewId = ui.onlineRole !== null ? ui.viewPlayer : 0;
-    const viewPlayer = g.players[viewId];
-    const viewWorker = g.logistics.workers[viewId];
-    const isLocalFp =
-      g.level.mode === "warehouse" &&
-      j.owner === viewId &&
-      Boolean(viewPlayer) &&
-      !viewPlayer?.cleaning &&
-      !viewWorker?.vehicle;
-    if (isLocalFp && viewPlayer) {
-      const yaw =
-        ui.onlineRole === "guest" && viewId === 1 ? getGuestLook().yaw : (viewWorker?.yaw ?? 0);
-      const fx = Math.sin(yaw);
-      const fz = -Math.cos(yaw);
-      root.current.position.set(viewPlayer.pos.x + fx * 1.08, 0, viewPlayer.pos.z + fz * 1.08);
-      root.current.rotation.y = Math.atan2(fx, fz);
-      if (handle.current) handle.current.rotation.x = -0.36;
-    } else {
-      root.current.position.set(j.x, 0, j.z);
-      root.current.rotation.y = j.heading;
-      if (handle.current) handle.current.rotation.x = 0;
-    }
+    if (!runtime.splitActive) applyForViewer(useUI.getState().viewPlayer);
   });
   return (
     <group ref={root}>
@@ -666,17 +817,28 @@ function DeliveryRoute() {
 void DeliveryRoute;
 export function LogisticsScene({ game }: { game: Game }) {
   const cargoKeys = useUI((s) => s.itemKeys);
+  const players = useUI((s) => s.players);
+  const onlineRole = useUI((s) => s.onlineRole);
+  const splitPref = useUI((s) => s.splitScreen);
+  const splitActive = isSplitScreenActive(game.level.mode, players, onlineRole, splitPref);
   const jack0 = game.logistics.jacks[0];
   return (
     <group>
       <ambientLight intensity={0.35} />
-      {game.level.mode === "warehouse" ? <WarehouseShell /> : <DistributionShell game={game} />}
+      {game.level.mode === "warehouse" ? (
+        <WarehouseShell splitActive={splitActive} />
+      ) : (
+        <DistributionShell game={game} />
+      )}
       {game.level.mode === "warehouse" && <TargetHighlight />}
+      {game.level.mode === "warehouse" && <VehicleContextPrompt />}
 
       {cargoKeys.map((key) => {
         const index = game.logistics.cargo.findIndex((c) => String(c.id) === key);
         const cargo = game.logistics.cargo[index];
-        return cargo ? <CargoView key={key} cargo={cargo} index={index} /> : null;
+        return cargo ? (
+          <CargoView key={key} cargo={cargo} index={index} splitActive={splitActive} />
+        ) : null;
       })}
       {game.logistics.jacks.map((jack, i) => (
         <JackView key={i} jack={jack} index={i} />

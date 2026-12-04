@@ -1,9 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { T } from "./constants";
 import { createGame, makeItem, place, step, tileAt } from "./game";
-import { nextHints, wantedComponent } from "./hints";
+import {
+  FEFO_WARN_SECONDS,
+  TRANSPORT_WARN_SECONDS,
+  TRUCK_WINDOW_WARN_SECONDS,
+  eventTargets,
+  nextHints,
+  wantedComponent,
+} from "./hints";
 import { LEVEL_1 } from "./level1";
+import { LEVEL_2 } from "./level2";
+import { LEVEL_3 } from "./level3";
 import { EMPTY_INPUT } from "./types";
+import { EXPEDITION_LANES, HOUSES } from "./warehouseWorld";
 
 const idle = [EMPTY_INPUT, EMPTY_INPUT];
 function run(g: ReturnType<typeof createGame>, seconds: number) {
@@ -66,5 +76,201 @@ describe("dicas de jogo", () => {
     const g = playing();
     run(g, 8);
     expect(forPlayer(g, 0)?.text).toContain("esteira");
+  });
+});
+
+describe("eventTargets (seta de eventos)", () => {
+  it("retorna null no pré-jogo e quando não há evento ativo", () => {
+    const pre = createGame(LEVEL_1, 2);
+    expect(eventTargets(pre, 0)).toBeNull();
+    const g = playing();
+    expect(eventTargets(g, 0)).toBeNull();
+    expect(eventTargets(g, 1)).toBeNull();
+  });
+
+  it("prioriza luminária apagada/apagão no quadro elétrico e some ao resolver", () => {
+    const g = playing();
+    const panel = g.tiles.find((t) => t.kind === "panel")!;
+    const press = tileAt(g, 1, 3)!;
+    place(g, press, makeItem(g, "chapa"));
+    run(g, T.PRESS_TIME + T.PRESS_OVERTIME + 0.1);
+    g.oil.push({ x: 4, z: 4, t: 1 });
+    g.extra.zones[0]!.state = "apagada";
+    g.extra.zones[0]!.strikes = 3;
+
+    const target = eventTargets(g, 0);
+    expect(target).toEqual({
+      kind: "panel",
+      x: panel.x,
+      z: panel.z,
+      label: "Ligar o quadro",
+    });
+
+    // Resolve energia -> cai para óleo (prioridade 2)
+    g.extra.zones[0]!.state = "acesa";
+    g.extra.zones[0]!.strikes = 0;
+    g.extra.blackout = 0;
+    expect(eventTargets(g, 0)?.kind).toBe("oil");
+
+    // Resolve óleo -> cai para prensa travada (prioridade 3)
+    g.oil = [];
+    expect(eventTargets(g, 0)?.kind).toBe("press_sucata");
+  });
+
+  it("aponta cada jogador para a poça de óleo mais próxima e some após limpar", () => {
+    const g = playing();
+    g.players[0]!.pos = { x: 3, z: 3 };
+    g.players[1]!.pos = { x: 12, z: 6 };
+    g.oil.push({ x: 3.5, z: 3, t: 1 }, { x: 11.5, z: 6, t: 1 });
+
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "oil",
+      x: 3.5,
+      z: 3,
+      label: "Limpar óleo",
+    });
+    expect(eventTargets(g, 1)).toEqual({
+      kind: "oil",
+      x: 11.5,
+      z: 6,
+      label: "Limpar óleo",
+    });
+
+    g.oil = [];
+    expect(eventTargets(g, 0)).toBeNull();
+    expect(eventTargets(g, 1)).toBeNull();
+  });
+
+  it("prensa: avisa carcaça virando sucata e guia sucata da prensa até a lixeira", () => {
+    const g = playing();
+    const press = tileAt(g, 1, 3)!;
+    const trash = g.tiles.find((t) => t.kind === "trash")!;
+    place(g, press, makeItem(g, "chapa"));
+
+    // Aquece até carcaça passar do aviso
+    run(g, T.PRESS_TIME + T.PRESS_WARN + 0.1);
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "press_carcaca",
+      x: press.x,
+      z: press.z,
+      label: "Tirar carcaça",
+    });
+
+    // Queima virando sucata
+    run(g, T.PRESS_OVERTIME - T.PRESS_WARN + 0.1);
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "press_sucata",
+      x: press.x,
+      z: press.z,
+      label: "Tirar sucata",
+    });
+
+    // Jogador 0 pega sucata -> aponta para lixeira
+    g.players[0]!.held = press.item;
+    press.item = null;
+    press.state = "idle";
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "press_trash",
+      x: trash.x,
+      z: trash.z,
+      label: "Levar à lixeira",
+    });
+
+    // Jogador descarta sucata -> evento resolvido
+    g.players[0]!.held = null;
+    expect(eventTargets(g, 0)).toBeNull();
+  });
+
+  it("fase 2: aponta palete FEFO vencendo (palete livre e destino ao carregar)", () => {
+    const g = createGame(LEVEL_2, 2);
+    run(g, T.COUNTDOWN + 0.05);
+
+    const cargo0 = g.logistics.cargo[0]!;
+    cargo0.deadline = g.time + FEFO_WARN_SECONDS - 5;
+
+    // Sem carga: aponta para o palete FEFO
+    const onFloor = eventTargets(g, 0);
+    expect(onFloor).toEqual({
+      kind: "fefo",
+      x: cargo0.x,
+      z: cargo0.z,
+      label: "Palete FEFO",
+    });
+
+    // Com carga armazenada na empilhadeira: usa destino calculado (faixa de expedição)
+    const f = g.logistics.forklift;
+    f.driver = 0;
+    f.cargo = cargo0.id;
+    cargo0.holder = { type: "forklift", id: 0 };
+    cargo0.storedOnce = true;
+    g.logistics.workers[0]!.vehicle = "empilhadeira";
+    const lane = EXPEDITION_LANES[cargo0.destColor];
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "fefo",
+      x: lane.x,
+      z: lane.z,
+      label: "Expedir FEFO",
+    });
+
+    // Expedido e sem outros urgentes -> some
+    cargo0.status = "expedido";
+    f.cargo = -1;
+    cargo0.holder = null;
+    expect(eventTargets(g, 0)).toBeNull();
+  });
+
+  it("fase 2: aponta janela do caminhão fechando para entrega na casa certa", () => {
+    const g = createGame(LEVEL_2, 2);
+    run(g, T.COUNTDOWN + 0.05);
+
+    const order = g.logistics.delivery.orders[0]!;
+    order.status = "held";
+    order.color = "azul";
+    order.owner = 0;
+    order.deadline = g.time + TRUCK_WINDOW_WARN_SECONDS - 10;
+    g.logistics.delivery.held[0] = order.id;
+
+    const target = eventTargets(g, 0);
+    expect(target?.kind).toBe("truck_window");
+    const matchesBlueHouse = HOUSES.some(
+      (h) => h.color === "azul" && h.doorX === target?.x && h.doorZ === target?.z,
+    );
+    expect(matchesBlueHouse).toBe(true);
+
+    order.status = "empty";
+    g.logistics.delivery.held[0] = -1;
+    expect(eventTargets(g, 0)).toBeNull();
+  });
+
+  it("fase 3: aponta carga perdendo o transporte e modal correspondente ao carregar", () => {
+    const g = createGame(LEVEL_3, 2);
+    run(g, T.COUNTDOWN + 0.05);
+
+    const cargo = g.logistics.cargo[0]!;
+    cargo.size = "caixa";
+    cargo.modal = "ferroviario";
+    cargo.deadline = g.time + TRANSPORT_WARN_SECONDS - 5;
+
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "transport",
+      x: cargo.x,
+      z: cargo.z,
+      label: "Carga perdendo prazo",
+    });
+
+    g.logistics.workers[0]!.carrying = cargo.id;
+    cargo.holder = { type: "player", id: 0 };
+    const zone = g.logistics.zones.find((z) => z.modal === "ferroviario")!;
+    expect(eventTargets(g, 0)).toEqual({
+      kind: "transport",
+      x: zone.x,
+      z: zone.z,
+      label: "Modal Ferroviário",
+    });
+
+    cargo.status = "distribuido";
+    g.logistics.workers[0]!.carrying = -1;
+    cargo.holder = null;
+    expect(eventTargets(g, 0)).toBeNull();
   });
 });
